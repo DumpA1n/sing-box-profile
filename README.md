@@ -1,68 +1,116 @@
 # sing-box-profile
 
-在本地运行 HTTP 订阅增强服务，每次收到请求时拉取上游 sing-box 订阅，注入内网 DNS、绕过 `fakeip` 的真实 IP 解析规则和直连路由规则，供 sing-box Desktop 直接订阅。
+全平台本地 sing-box 订阅增强服务与命令行工具，通过纯 Python（3.9+，无第三方依赖）为上游订阅按需注入内置 Tailscale endpoint、内网 DNS 与直连路由，以及绕过 `fakeip` 的真实 IP 解析规则。
 
 ## 文件说明
 
 | 文件 | 作用 |
 | --- | --- |
-| `sing_box_profile.py` | 主程序，提供 `enhance`、`serve`、`install-task` 三个子命令。 |
-| `subscription-url.txt` | 存放上游原始 HTTP(S) 订阅 URL（新机器自行创建）。 |
+| `sing_box_profile.py` | 主程序，提供 `enhance`、`serve`、`install-service`、`uninstall-service` 子命令 |
+| `settings.example.json` | 配置文件模板，复制到本地并重命名为 `settings.json` 使用 |
+| `test_sing_box_profile.py` | 单元测试，运行 `python -m unittest` 验证 |
+| `settings.json` | 本机配置文件（不入库），每次请求自动热加载 |
+| `subscription-url.txt` | 可选，存放上游原始 HTTP(S) 订阅地址（不入库，也兼容 `[url](url)` 形式） |
+| `auth-key.txt` | 可选，存放 Tailscale auth key（不入库） |
 
-## 环境要求
+## 补丁模块
 
-- Python 3.8+（无第三方依赖）。
+所有补丁均可在 `settings.json` 中独立开关，重复执行保持幂等。
 
-## 新机器使用
+| 模块 | 改动内容 | 规则位置 |
+| --- | --- | --- |
+| `tailscale` | 新增 `ts-ep` endpoint 与 `DNS-TS`；从 TUN `route_exclude_address` 移除 Tailscale 网段（`100.64.0.0/10`，TUN 含 IPv6 时追加 `fd7a:115c:a1e0::/48`） | `dns.rules` 首部（`ts.net` -> `DNS-TS`，位于 `fakeip` 之前）；`route.rules` 位于前导 `sniff`/`resolve` 之后、上游私网与分流规则之前 |
+| `internal_dns` | 新增 `LOCAL-INTERNAL-DNS`（UDP，上游 `direct` 为空出站时省略 `detour` 以兼容 sing-box 1.12+），解析时 `disable_cache: true` | `dns.rules` 位于 `fakeip` 之前；`route.rules` 位于最后一条 `sniff` 规则之后并转发至 `Direct` |
+| `real_ip_proxy` | 复用或创建直连 DNS（自动跳过 `fakeip`、`LOCAL-INTERNAL-DNS` 与 `tailscale` 类型） | `dns.rules` 位于 `fakeip` 之前，保持原有代理出站路由不变 |
 
-1. 将仓库拉取或复制到本地目录（Windows 路径中不要包含双引号）。
-2. 在目录内创建 `subscription-url.txt`，写入原始上游 HTTP(S) 订阅 URL（也兼容 `[url](url)` 形式）。
-3. 按平台启动：
-   - **Windows**：注册并启动登录自启计划任务（使用 `pythonw.exe` 无窗口运行，日志写入 `%LOCALAPPDATA%\sing-box-profile-sync\sync.log`）。
+`domain_suffix` 同时匹配根域名与所有子域名。
 
-     ```sh
-     python sing_box_profile.py install-task --force --start
-     ```
+## 配置示例
 
-   - **macOS / Linux**：直接启动服务；如需开机自启，自行接入 `launchd` 或 `systemd`。
+复制 `settings.example.json` 为 `settings.json`，按设备用途调整开关。未写出的字段使用内置默认值。
 
-     ```sh
-     python3 sing_box_profile.py serve --source-file ./subscription-url.txt
-     ```
+### 个人设备（开启 Tailscale，关闭内网规则）
 
-   - **任意平台（仅生成静态配置）**：
-
-     ```sh
-     python3 sing_box_profile.py enhance --check "https://上游订阅地址" ./config.json
-     ```
-
-4. 在 sing-box Desktop 中添加远程订阅，地址填写 `http://127.0.0.1:18080/config.json`。
-
-## 添加或修改白名单
-
-规则集中定义在 `sing_box_profile.py` 顶部的常量中。修改后重启运行中的 `serve` 服务或计划任务即可生效：
-
-```sh
-python sing_box_profile.py install-task --force --start
+```json
+{
+  "subscription_url_file": "subscription-url.txt",
+  "tailscale": {
+    "enabled": true,
+    "state_directory": "tailscale"
+  },
+  "internal_dns": {
+    "enabled": false
+  },
+  "real_ip_proxy": {
+    "enabled": true,
+    "domain_suffix": ["awswaf.com"]
+  }
+}
 ```
 
-| 目标行为 | DNS 解析 | 路由出站 | 修改位置 |
-| --- | --- | --- | --- |
-| 内网域名 | `LOCAL-INTERNAL-DNS`（默认 `192.168.1.1`，`disable_cache: true`） | `Direct`（插在最后一条 `sniff` 规则后） | `INTERNAL_DIRECT_DOMAIN_SUFFIXES` |
-| 绕过 `fakeip` 但仍走代理 | 自动选中的直连 DNS（如 `DNS-DIRECT`） | 保持原路由 | `REAL_IP_PROXY_DOMAIN_SUFFIXES` |
-| 公网域名直连 | 自动选中的直连 DNS | `Direct`（插在最后一条 `sniff` 规则后） | 脚本未内置该列表，需新增 `PUBLIC_DIRECT_DOMAIN_SUFFIXES` 并在 `is_managed_dns_rule`、`dns["rules"]` 及 `route["rules"]` 中同步处理 |
+### 内网设备（开启内网 DNS，按需开关 Tailscale）
 
-`domain_suffix` 会同时匹配根域名和所有子域名；仅需精确匹配单个域名时，应改用 `domain` 字段。
+```json
+{
+  "subscription_url_file": "subscription-url.txt",
+  "tailscale": {
+    "enabled": false
+  },
+  "internal_dns": {
+    "enabled": true,
+    "server": "192.168.1.1",
+    "domain_suffix": ["lab.example", "office.example"]
+  },
+  "real_ip_proxy": {
+    "enabled": true,
+    "domain_suffix": ["awswaf.com"]
+  }
+}
+```
 
-## 排错与常用参数
+也可直接将订阅地址写入 `subscription_url` 字段，代替单独的 `subscription-url.txt`。修改 `settings.json` 中除 `listen` 和 `port` 之外的字段后，无需重启服务，下次客户端刷新订阅即生效。
 
-- **健康检查**：访问 `http://127.0.0.1:18080/health` 应返回 HTTP `204`。
-- **缓存位置**：Windows 为 `%LOCALAPPDATA%\sing-box-profile-sync\`，其他平台为 `${XDG_CACHE_HOME:-~/.cache}/sing-box-profile-sync/`。
-- **修改默认内网 DNS**：通过 `--lab-dns ADDRESS` 参数或 `LAB_DNS` 环境变量覆盖。
-- **本地验证配置**：
+## 安装与自启
+
+1. 将仓库拉取到本地目录（Windows 路径中不要包含双引号）。
+2. 创建 `subscription-url.txt`（POSIX 建议设为 `chmod 600`），并从 `settings.example.json` 复制生成 `settings.json`。
+3. 注册并启动当前用户的开机自启服务：
+
+   ```sh
+   python3 sing_box_profile.py install-service --force
+   ```
+
+   Windows 使用 `python` 命令运行同一指令。各平台对应的后台服务机制如下：
+
+   | 平台 | 自启方式 | 默认服务名 | 日志位置 |
+   | --- | --- | --- | --- |
+   | Windows | Task Scheduler（`pythonw.exe` 无窗口运行） | `sing-box-profile-sync` | `%LOCALAPPDATA%\sing-box-profile-sync\sync.log` |
+   | macOS | LaunchAgent（`~/Library/LaunchAgents/`） | `com.sing-box-profile.sync` | `~/.cache/sing-box-profile-sync/sync.log` |
+   | Linux | `systemd --user` | `sing-box-profile-sync` | `${XDG_CACHE_HOME:-~/.cache}/sing-box-profile-sync/sync.log` |
+
+4. 卸载自启服务（保留 `settings.json`、订阅文件及客户端内的 Tailscale 状态）：
+
+   ```sh
+   python3 sing_box_profile.py uninstall-service
+   ```
+
+5. 在 sing-box 客户端（SFM、sing-box Desktop 等）中添加远程订阅，地址填写 `http://127.0.0.1:18080/config.json` 或 `http://127.0.0.1:18080/`。
+
+## 首次登录 Tailscale
+
+启用内置 `tailscale` endpoint 时，先退出系统中的独立 Tailscale 客户端，防止两个 TUN 冲突。sing-box 内核需编译包含 `with_tailscale` 特性。
+
+- **交互式授权**：临时将客户端订阅地址设为 `http://127.0.0.1:18080/?log=info` 并连接，从客户端日志中打开 Tailscale 登录链接完成授权。节点身份保存在 `state_directory` 后，将地址改回 `http://127.0.0.1:18080/`。
+- **Auth Key 授权**：在 Tailscale 控制台生成 auth key，写入 `auth-key.txt` 或 `settings.json` 的 `tailscale.auth_key` 字段，连接后自动注册。
+
+## HTTP 接口与常用命令
+
+- **订阅地址**：`GET /` 与 `GET /config.json` 等价；自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`（可通过 `settings.json` 的 `user_agent` 强制覆盖）。
+- **查询参数覆盖**：支持 `?log=<level>`、`?ts=0|1`、`?internal=0|1`、`?real_ip=0|1`，仅作用于当前请求，优先级高于 `settings.json`。
+- **健康检查**：`GET /health` 返回 HTTP `204`。
+- **拉取、校验与缓存**：上游拉取在 30 秒总超时内按 1/2/4 秒退避重试，每次重试重新读取系统代理。`check` 默认值为 `auto`，发现 `sing-box` CLI 时（包括 macOS Homebrew 路径）在写缓存前执行 `sing-box check`，未安装 CLI 时自动跳过；设为 `always` 可强制校验。请求最多等待 10 秒获取最新配置，超时或上游失败时返回上次校验通过的本地缓存。
+- **离线单次生成**：
 
   ```sh
-  python3 sing_box_profile.py enhance --check ./input.json ./test-out.json
+  python3 sing_box_profile.py enhance --check ./input.json ./output.json
   ```
-
-- **单次请求超时与缓存回退**：`/config.json` 最多等待 10 秒获取最新配置；超时或上游失败时返回上次成功缓存，后台任务仍会继续更新缓存。

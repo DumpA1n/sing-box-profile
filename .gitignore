@@ -1,4 +1,7 @@
+settings.json
 subscription-url.txt
+auth-key.txt
 generated.json
+*.log
 __pycache__/
 *.pyc

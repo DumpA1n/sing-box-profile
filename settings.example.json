@@ -1,0 +1,29 @@
+{
+  "subscription_url": "",
+  "subscription_url_file": "subscription-url.txt",
+  "user_agent": "",
+  "listen": "127.0.0.1",
+  "port": 18080,
+  "check": "auto",
+  "sing_box_bin": "",
+  "tailscale": {
+    "enabled": true,
+    "state_directory": "tailscale",
+    "auth_key": "",
+    "auth_key_file": "auth-key.txt"
+  },
+  "internal_dns": {
+    "enabled": false,
+    "server": "192.168.1.1",
+    "domain_suffix": [
+      "lab.example",
+      "office.example"
+    ]
+  },
+  "real_ip_proxy": {
+    "enabled": true,
+    "domain_suffix": [
+      "awswaf.com"
+    ]
+  }
+}

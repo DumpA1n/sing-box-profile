@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Enhance sing-box subscriptions, serve them locally, and install autostart."""
+"""Enhance sing-box subscriptions, serve them locally, and manage autostart."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -12,6 +13,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -21,27 +23,85 @@ import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request, build_opener
 
-DEFAULT_LAB_DNS = "192.168.1.1"
 DEFAULT_LISTEN_ADDRESS = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 18080
 DEFAULT_USER_AGENT = "sing-box"
-DEFAULT_TASK_NAME = "sing-box-profile-sync"
+DEFAULT_SERVICE_NAME = "sing-box-profile-sync"
+DEFAULT_MACOS_LABEL = "com.sing-box-profile.sync"
+DEFAULT_CHECK_MODE = "auto"
 
-# Managed domain rules injected on top of the upstream subscription.
+DEFAULT_TS_STATE_DIR = "tailscale"
+DEFAULT_TS_AUTH_KEY_FILE = "auth-key.txt"
+DEFAULT_INTERNAL_DNS_SERVER = "192.168.1.1"
+DEFAULT_SUBSCRIPTION_URL_FILE = "subscription-url.txt"
+
+TS_TAG = "ts-ep"
+TS_DNS_TAG = "DNS-TS"
+TS_SUFFIX = "ts.net"
+TS_CIDR = "100.64.0.0/10"
+TS_CIDR6 = "fd7a:115c:a1e0::/48"
+
 INTERNAL_DNS_TAG = "LOCAL-INTERNAL-DNS"
-INTERNAL_DIRECT_DOMAIN_SUFFIXES = ["lab.example", "office.example"]
-REAL_IP_PROXY_DOMAIN_SUFFIXES = ["awswaf.com"]
+DIRECT_DNS_TYPES = frozenset({"udp", "tcp", "tls", "https", "quic", "h3", "local", "dhcp"})
+VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error", "fatal", "panic"})
+VALID_CHECK_MODES = ("auto", "always", "never")
+MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
 
-# sing-box Desktop abandons slow profile updates, so /config.json waits up to
-# FRESH_WAIT_SECONDS before falling back to the last successfully cached copy.
+# GUI clients abandon slow profile updates, so HTTP requests wait up to
+# FRESH_WAIT_SECONDS before falling back to the last validated cached copy.
 FRESH_WAIT_SECONDS = 10
-FETCH_TIMEOUT_SECONDS = 20
-FETCH_RETRIES = 3
+FETCH_TIMEOUT_SECONDS = 30
+FETCH_RETRY_DELAYS = (1, 2, 4)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SETTINGS_FILE = SCRIPT_DIR / "settings.json"
+
+
+@dataclass(frozen=True)
+class TailscaleSettings:
+    enabled: bool = False
+    state_directory: str = DEFAULT_TS_STATE_DIR
+    auth_key: str = ""
+    auth_key_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class InternalDnsSettings:
+    enabled: bool = False
+    server: str = DEFAULT_INTERNAL_DNS_SERVER
+    domain_suffix: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RealIpProxySettings:
+    enabled: bool = False
+    domain_suffix: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    base_dir: Path = SCRIPT_DIR
+    subscription_url: str = ""
+    subscription_url_file: Path | None = None
+    user_agent: str = ""
+    listen: str = DEFAULT_LISTEN_ADDRESS
+    port: int = DEFAULT_LISTEN_PORT
+    check: str = DEFAULT_CHECK_MODE
+    sing_box_bin: str = ""
+    tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
+    internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
+    real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
+
+
+@dataclass(frozen=True)
+class PatchOptions:
+    tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
+    internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
+    real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
+    log_level: str | None = None
 
 
 def default_cache_dir() -> Path:
@@ -72,10 +132,217 @@ def replace_tagged(items: list[Any], tag: str, replacement: dict[str, Any]) -> l
 
 def list_value(value: Any) -> list[str]:
     if isinstance(value, list):
-        return value
+        return [item for item in value if isinstance(item, str)]
     if isinstance(value, str):
         return [value]
     return []
+
+
+def validate_ip(address: str, label: str = "internal_dns.server") -> str:
+    try:
+        ipaddress.ip_address(address)
+    except ValueError as error:
+        raise ValueError(f"invalid {label} address: {address}") from error
+    return address
+
+
+def validate_port(value: str | int) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535") from error
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535")
+    return port
+
+
+def validate_log_level(level: str | None) -> str | None:
+    if level is None or level == "":
+        return None
+    normalized = level.strip().lower()
+    if normalized not in VALID_LOG_LEVELS:
+        allowed = ", ".join(sorted(VALID_LOG_LEVELS))
+        raise ValueError(f"invalid log level '{level}'; expected one of: {allowed}")
+    return normalized
+
+
+def validate_check_mode(mode: str) -> str:
+    normalized = mode.strip().lower()
+    if normalized not in VALID_CHECK_MODES:
+        allowed = ", ".join(VALID_CHECK_MODES)
+        raise ValueError(f"invalid check mode '{mode}'; expected one of: {allowed}")
+    return normalized
+
+
+def parse_bool_query(value: str, name: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"invalid boolean query parameter {name}={value}")
+
+
+def _resolve_relative_path(raw: Any, base_dir: Path) -> Path | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("path fields in settings must be strings")
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    path = Path(stripped).expanduser()
+    return path if path.is_absolute() else (base_dir / path).resolve()
+
+
+def _parse_domain_suffixes(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError(f"{field_name} must be a list of domain suffixes")
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field_name} entries must be non-empty strings")
+        result.append(item.strip())
+    return tuple(dict.fromkeys(result))
+
+
+def _parse_bool(raw: Any, default: bool, field_name: str) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be a boolean")
+    return raw
+
+
+def _parse_string(raw: Any, default: str, field_name: str) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string")
+    return raw.strip()
+
+
+def load_settings(path: Path | None) -> AppSettings:
+    if path is None:
+        return AppSettings(
+            base_dir=SCRIPT_DIR,
+            subscription_url_file=SCRIPT_DIR / DEFAULT_SUBSCRIPTION_URL_FILE,
+            tailscale=TailscaleSettings(auth_key_file=SCRIPT_DIR / DEFAULT_TS_AUTH_KEY_FILE),
+        )
+
+    resolved = path.resolve()
+    try:
+        raw_text = resolved.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise RuntimeError(f"cannot read settings file {resolved}: {error}") from error
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid JSON in settings file {resolved}: {error}") from error
+
+    if not isinstance(data, dict):
+        raise ValueError(f"settings file {resolved} must contain a JSON object")
+
+    base_dir = resolved.parent
+    subscription_url = _parse_string(data.get("subscription_url"), "", "subscription_url")
+    if "subscription_url_file" in data:
+        subscription_url_file = _resolve_relative_path(data.get("subscription_url_file"), base_dir)
+    else:
+        subscription_url_file = (base_dir / DEFAULT_SUBSCRIPTION_URL_FILE).resolve()
+
+    user_agent = _parse_string(data.get("user_agent"), "", "user_agent")
+    listen = _parse_string(data.get("listen"), DEFAULT_LISTEN_ADDRESS, "listen") or DEFAULT_LISTEN_ADDRESS
+    raw_port = data.get("port", DEFAULT_LISTEN_PORT)
+    if isinstance(raw_port, bool):
+        raise ValueError("port must be an integer from 1 to 65535")
+    try:
+        port = validate_port(raw_port)
+    except argparse.ArgumentTypeError as error:
+        raise ValueError(str(error)) from error
+
+    check_mode = validate_check_mode(_parse_string(data.get("check"), DEFAULT_CHECK_MODE, "check"))
+    sing_box_bin = _parse_string(data.get("sing_box_bin"), "", "sing_box_bin")
+
+    ts_raw = data.get("tailscale") or {}
+    if not isinstance(ts_raw, dict):
+        raise ValueError("tailscale must be a JSON object")
+    ts_auth_key_file = (
+        _resolve_relative_path(ts_raw.get("auth_key_file"), base_dir)
+        if "auth_key_file" in ts_raw
+        else (base_dir / DEFAULT_TS_AUTH_KEY_FILE).resolve()
+    )
+    ts_state_dir = _parse_string(
+        ts_raw.get("state_directory"),
+        DEFAULT_TS_STATE_DIR,
+        "tailscale.state_directory",
+    )
+    if not ts_state_dir:
+        raise ValueError("tailscale.state_directory must not be empty")
+    tailscale = TailscaleSettings(
+        enabled=_parse_bool(ts_raw.get("enabled"), False, "tailscale.enabled"),
+        state_directory=ts_state_dir,
+        auth_key=_parse_string(ts_raw.get("auth_key"), "", "tailscale.auth_key"),
+        auth_key_file=ts_auth_key_file,
+    )
+
+    internal_raw = data.get("internal_dns") or {}
+    if not isinstance(internal_raw, dict):
+        raise ValueError("internal_dns must be a JSON object")
+    internal_enabled = _parse_bool(internal_raw.get("enabled"), False, "internal_dns.enabled")
+    internal_server = _parse_string(
+        internal_raw.get("server"),
+        DEFAULT_INTERNAL_DNS_SERVER,
+        "internal_dns.server",
+    )
+    internal_suffixes = _parse_domain_suffixes(
+        internal_raw.get("domain_suffix"),
+        "internal_dns.domain_suffix",
+    )
+    if internal_enabled and internal_suffixes:
+        validate_ip(internal_server, "internal_dns.server")
+    internal_dns = InternalDnsSettings(
+        enabled=internal_enabled,
+        server=internal_server,
+        domain_suffix=internal_suffixes,
+    )
+
+    real_ip_raw = data.get("real_ip_proxy") or {}
+    if not isinstance(real_ip_raw, dict):
+        raise ValueError("real_ip_proxy must be a JSON object")
+    real_ip_proxy = RealIpProxySettings(
+        enabled=_parse_bool(real_ip_raw.get("enabled"), False, "real_ip_proxy.enabled"),
+        domain_suffix=_parse_domain_suffixes(
+            real_ip_raw.get("domain_suffix"),
+            "real_ip_proxy.domain_suffix",
+        ),
+    )
+
+    return AppSettings(
+        base_dir=base_dir,
+        subscription_url=subscription_url,
+        subscription_url_file=subscription_url_file,
+        user_agent=user_agent,
+        listen=listen,
+        port=port,
+        check=check_mode,
+        sing_box_bin=sing_box_bin,
+        tailscale=tailscale,
+        internal_dns=internal_dns,
+        real_ip_proxy=real_ip_proxy,
+    )
+
+
+def resolve_tailscale_auth_key(ts: TailscaleSettings) -> str:
+    if ts.auth_key:
+        return ts.auth_key
+    if ts.auth_key_file is not None and ts.auth_key_file.is_file():
+        return ts.auth_key_file.read_text(encoding="utf-8-sig").strip()
+    return ""
 
 
 def find_direct_tag(outbounds: list[Any]) -> str:
@@ -100,14 +367,21 @@ def find_direct_tag(outbounds: list[Any]) -> str:
     return tag
 
 
-def find_direct_dns_tag(dns_servers: list[Any], direct_tag: str) -> str:
+def is_plain_direct_outbound(outbounds: list[Any], tag: str) -> bool:
+    for item in outbounds:
+        if isinstance(item, dict) and item.get("tag") == tag:
+            return item.get("type") == "direct" and set(item.keys()) == {"type", "tag"}
+    return False
+
+
+def find_direct_dns_tag(dns_servers: list[Any], outbounds: list[Any], direct_tag: str) -> str:
     candidates = [
         item["tag"]
         for item in dns_servers
         if isinstance(item, dict)
         and item.get("tag")
-        and item.get("type") != "fakeip"
-        and item.get("tag") != INTERNAL_DNS_TAG
+        and item.get("type") not in {"fakeip", "tailscale"}
+        and item.get("tag") not in {INTERNAL_DNS_TAG, TS_DNS_TAG}
     ]
     for preferred in ("DNS-DIRECT", "DNS-NODE-RESOLVER", "DNS-RESOLVER"):
         if preferred in candidates:
@@ -119,6 +393,14 @@ def find_direct_dns_tag(dns_servers: list[Any], direct_tag: str) -> str:
             and item.get("detour") == direct_tag
         ):
             return item["tag"]
+    for item in dns_servers:
+        if (
+            isinstance(item, dict)
+            and item.get("tag") in candidates
+            and not item.get("detour")
+            and item.get("type") in DIRECT_DNS_TYPES
+        ):
+            return item["tag"]
 
     used_tags = {
         item.get("tag")
@@ -126,62 +408,104 @@ def find_direct_dns_tag(dns_servers: list[Any], direct_tag: str) -> str:
         if isinstance(item, dict) and isinstance(item.get("tag"), str)
     }
     tag = "LOCAL-DIRECT-DNS" if "LOCAL-DIRECT-DNS" not in used_tags else "LOCAL-ENHANCE-DIRECT-DNS"
-    dns_servers.append(
-        {
-            "type": "udp",
-            "tag": tag,
-            "server": "223.5.5.5",
-            "server_port": 53,
-            "detour": direct_tag,
-        }
-    )
+    server_entry: dict[str, Any] = {
+        "type": "udp",
+        "tag": tag,
+        "server": "223.5.5.5",
+        "server_port": 53,
+    }
+    # sing-box 1.12+ typed DNS servers dial directly by default and fail at
+    # runtime when detour points to a plain empty direct outbound.
+    if not is_plain_direct_outbound(outbounds, direct_tag):
+        server_entry["detour"] = direct_tag
+    dns_servers.append(server_entry)
     return tag
 
 
-def is_managed_dns_rule(rule: Any) -> bool:
+def _is_managed_dns_rule(rule: Any, real_ip_suffixes: set[str]) -> bool:
     if not isinstance(rule, dict):
         return False
-    if rule.get("server") == INTERNAL_DNS_TAG:
+    if rule.get("server") in {TS_DNS_TAG, INTERNAL_DNS_TAG}:
         return True
-    suffixes = set(list_value(rule.get("domain_suffix")))
-    return (
-        bool(suffixes)
-        and suffixes <= set(REAL_IP_PROXY_DOMAIN_SUFFIXES)
-        and rule.get("action", "route") == "route"
-    )
-
-
-def is_internal_route_rule(rule: Any) -> bool:
-    if not isinstance(rule, dict):
+    if not real_ip_suffixes:
         return False
     suffixes = set(list_value(rule.get("domain_suffix")))
     return (
         bool(suffixes)
-        and suffixes <= set(INTERNAL_DIRECT_DOMAIN_SUFFIXES)
+        and suffixes <= real_ip_suffixes
         and rule.get("action", "route") == "route"
     )
 
 
-def validate_ip(address: str) -> str:
-    try:
-        ipaddress.ip_address(address)
-    except ValueError as error:
-        raise ValueError(f"invalid --lab-dns address: {address}") from error
-    return address
+def _is_managed_route_rule(rule: Any, internal_suffixes: set[str]) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    if rule.get("outbound") == TS_TAG:
+        return True
+    if not internal_suffixes:
+        return False
+    suffixes = set(list_value(rule.get("domain_suffix")))
+    return (
+        bool(suffixes)
+        and suffixes <= internal_suffixes
+        and rule.get("action", "route") == "route"
+    )
 
 
-def validate_port(value: str) -> int:
-    try:
-        port = int(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535") from error
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535")
-    return port
+SING_BOX_UA_MARKERS = ("sing-box", "sfm", "sfw", "sfi", "sfa")
 
 
-def enhance_config_bytes(raw: bytes, lab_dns: str) -> bytes:
-    validate_ip(lab_dns)
+def select_forwarded_user_agent(client_ua: str | None) -> str:
+    if client_ua:
+        lowered = client_ua.lower()
+        if any(marker in lowered for marker in SING_BOX_UA_MARKERS):
+            return client_ua
+    return DEFAULT_USER_AGENT
+
+
+def _tailscale_route_insertion_index(route_rules: list[Any]) -> int:
+    """Return index after leading sniff/resolve actions before any route/reject rules."""
+    insert_at = 0
+    for index, rule in enumerate(route_rules):
+        if not isinstance(rule, dict):
+            break
+        action = rule.get("action")
+        if action in {"sniff", "resolve"}:
+            insert_at = index + 1
+            continue
+        if action == "hijack-dns":
+            continue
+        break
+    return insert_at
+
+
+def _internal_route_insertion_index(route_rules: list[Any]) -> int:
+    """Return index right after the last sniff rule so TUN traffic has domain metadata."""
+    sniff_indexes = [
+        index
+        for index, rule in enumerate(route_rules)
+        if isinstance(rule, dict) and rule.get("action") == "sniff"
+    ]
+    return sniff_indexes[-1] + 1 if sniff_indexes else 0
+
+
+def _tun_has_ipv6(tuns: list[dict[str, Any]]) -> bool:
+    for tun in tuns:
+        for key in ("address", "inet6_address"):
+            if any(":" in addr for addr in list_value(tun.get(key))):
+                return True
+    return False
+
+
+def enhance_config_bytes(raw: bytes, options: PatchOptions) -> bytes:
+    log_level = validate_log_level(options.log_level)
+    internal_active = options.internal_dns.enabled and bool(options.internal_dns.domain_suffix)
+    real_ip_active = options.real_ip_proxy.enabled and bool(options.real_ip_proxy.domain_suffix)
+    ts_active = options.tailscale.enabled
+
+    if internal_active:
+        validate_ip(options.internal_dns.server, "internal_dns.server")
+
     try:
         config = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeError, json.JSONDecodeError) as error:
@@ -190,58 +514,145 @@ def enhance_config_bytes(raw: bytes, lab_dns: str) -> bytes:
     if not isinstance(config, dict):
         raise ValueError("the sing-box configuration root must be a JSON object")
 
-    outbounds = require_array(config, "outbounds")
-    direct_tag = find_direct_tag(outbounds)
+    if log_level:
+        require_object(config, "log")["level"] = log_level
 
-    dns = require_object(config, "dns")
-    dns_servers = require_array(dns, "servers")
-    dns_servers = replace_tagged(
-        dns_servers,
-        INTERNAL_DNS_TAG,
-        {
-            "type": "udp",
-            "tag": INTERNAL_DNS_TAG,
-            "server": lab_dns,
-            "detour": direct_tag,
-        },
-    )
-    direct_dns_tag = find_direct_dns_tag(dns_servers, direct_tag)
-    dns["servers"] = dns_servers
+    direct_tag: str | None = None
+    outbounds: list[Any] | None = None
+    if internal_active or real_ip_active:
+        outbounds = require_array(config, "outbounds")
+        direct_tag = find_direct_tag(outbounds)
 
-    dns_rules = [rule for rule in require_array(dns, "rules") if not is_managed_dns_rule(rule)]
-    dns["rules"] = [
-        {
-            "domain_suffix": list(INTERNAL_DIRECT_DOMAIN_SUFFIXES),
-            "action": "route",
-            "server": INTERNAL_DNS_TAG,
-            "disable_cache": True,
-        },
-        # Resolve before fakeip so TUN forwards real IPv4 destinations to proxy nodes
-        # whose remote resolution for these domains times out, while keeping proxy routing.
-        {
-            "domain_suffix": list(REAL_IP_PROXY_DOMAIN_SUFFIXES),
-            "action": "route",
-            "server": direct_dns_tag,
-        },
-    ] + dns_rules
+    ts_cidrs: list[str] = []
+    if ts_active:
+        ep: dict[str, Any] = {
+            "type": "tailscale",
+            "tag": TS_TAG,
+            "state_directory": options.tailscale.state_directory,
+        }
+        auth_key = resolve_tailscale_auth_key(options.tailscale)
+        if auth_key:
+            ep["auth_key"] = auth_key
+        endpoints = require_array(config, "endpoints")
+        config["endpoints"] = replace_tagged(endpoints, TS_TAG, ep)
 
-    route = require_object(config, "route")
-    route_rules = [
-        rule for rule in require_array(route, "rules") if not is_internal_route_rule(rule)
-    ]
-    internal_route = {
-        "domain_suffix": list(INTERNAL_DIRECT_DOMAIN_SUFFIXES),
-        "action": "route",
-        "outbound": direct_tag,
-    }
-    sniff_indexes = [
-        index
-        for index, rule in enumerate(route_rules)
-        if isinstance(rule, dict) and rule.get("action") == "sniff"
-    ]
-    insert_at = sniff_indexes[-1] + 1 if sniff_indexes else 0
-    route_rules.insert(insert_at, internal_route)
-    route["rules"] = route_rules
+        inbounds = [item for item in config.get("inbounds", []) if isinstance(item, dict)]
+        tuns = [item for item in inbounds if item.get("type") == "tun"]
+        ts_cidrs = [TS_CIDR]
+        if _tun_has_ipv6(tuns):
+            ts_cidrs.append(TS_CIDR6)
+        for tun in tuns:
+            if "route_exclude_address" in tun:
+                tun["route_exclude_address"] = [
+                    addr
+                    for addr in list_value(tun["route_exclude_address"])
+                    if addr not in ts_cidrs
+                ]
+
+    if ts_active or internal_active or real_ip_active:
+        dns = require_object(config, "dns")
+        dns_servers = require_array(dns, "servers")
+
+        if ts_active:
+            dns_servers = replace_tagged(
+                dns_servers,
+                TS_DNS_TAG,
+                {
+                    "type": "tailscale",
+                    "tag": TS_DNS_TAG,
+                    "endpoint": TS_TAG,
+                    "accept_default_resolvers": False,
+                },
+            )
+
+        if internal_active:
+            assert outbounds is not None and direct_tag is not None
+            internal_server: dict[str, Any] = {
+                "type": "udp",
+                "tag": INTERNAL_DNS_TAG,
+                "server": options.internal_dns.server,
+            }
+            if not is_plain_direct_outbound(outbounds, direct_tag):
+                internal_server["detour"] = direct_tag
+            dns_servers = replace_tagged(dns_servers, INTERNAL_DNS_TAG, internal_server)
+
+        direct_dns_tag: str | None = None
+        if real_ip_active:
+            assert outbounds is not None and direct_tag is not None
+            direct_dns_tag = find_direct_dns_tag(dns_servers, outbounds, direct_tag)
+
+        dns["servers"] = dns_servers
+
+        real_ip_suffix_set = set(options.real_ip_proxy.domain_suffix) if real_ip_active else set()
+        dns_rules = [
+            rule
+            for rule in require_array(dns, "rules")
+            if not _is_managed_dns_rule(rule, real_ip_suffix_set)
+        ]
+        new_dns_rules: list[dict[str, Any]] = []
+        if ts_active:
+            new_dns_rules.append(
+                {
+                    "domain_suffix": [TS_SUFFIX],
+                    "action": "route",
+                    "server": TS_DNS_TAG,
+                }
+            )
+        if internal_active:
+            new_dns_rules.append(
+                {
+                    "domain_suffix": list(options.internal_dns.domain_suffix),
+                    "action": "route",
+                    "server": INTERNAL_DNS_TAG,
+                    "disable_cache": True,
+                }
+            )
+        if real_ip_active:
+            assert direct_dns_tag is not None
+            new_dns_rules.append(
+                {
+                    "domain_suffix": list(options.real_ip_proxy.domain_suffix),
+                    "action": "route",
+                    "server": direct_dns_tag,
+                }
+            )
+        dns["rules"] = new_dns_rules + dns_rules
+
+    if ts_active or internal_active:
+        route = require_object(config, "route")
+        internal_suffix_set = (
+            set(options.internal_dns.domain_suffix) if internal_active else set()
+        )
+        route_rules = [
+            rule
+            for rule in require_array(route, "rules")
+            if not _is_managed_route_rule(rule, internal_suffix_set)
+        ]
+        ts_index: int | None = None
+        if ts_active:
+            ts_index = _tailscale_route_insertion_index(route_rules)
+            route_rules.insert(
+                ts_index,
+                {
+                    "ip_cidr": ts_cidrs,
+                    "action": "route",
+                    "outbound": TS_TAG,
+                },
+            )
+        if internal_active:
+            assert direct_tag is not None
+            internal_index = _internal_route_insertion_index(route_rules)
+            if ts_index is not None and internal_index == ts_index:
+                internal_index = ts_index + 1
+            route_rules.insert(
+                internal_index,
+                {
+                    "domain_suffix": list(options.internal_dns.domain_suffix),
+                    "action": "route",
+                    "outbound": direct_tag,
+                },
+            )
+        route["rules"] = route_rules
 
     rendered = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     return rendered.encode("utf-8")
@@ -249,8 +660,7 @@ def enhance_config_bytes(raw: bytes, lab_dns: str) -> bytes:
 
 def atomic_write_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Profiles contain proxy credentials. mkstemp creates mode 0600 on POSIX;
-    # on Windows it inherits the per-user ACL of the destination directory.
+    # mkstemp creates mode 0600 on POSIX; on Windows it inherits the user ACL.
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -286,20 +696,50 @@ def normalize_subscription_url(raw: str) -> str:
     return value
 
 
+def resolve_subscription_url(
+    settings: AppSettings,
+    explicit_url: str | None = None,
+    explicit_file: Path | None = None,
+) -> str:
+    if explicit_file is not None:
+        try:
+            raw = explicit_file.read_text(encoding="utf-8-sig")
+        except OSError as error:
+            raise RuntimeError(f"cannot read source URL file {explicit_file}: {error}") from error
+        return normalize_subscription_url(raw)
+    if explicit_url:
+        return normalize_subscription_url(explicit_url)
+    if settings.subscription_url:
+        return normalize_subscription_url(settings.subscription_url)
+    if settings.subscription_url_file is not None:
+        try:
+            raw = settings.subscription_url_file.read_text(encoding="utf-8-sig")
+        except OSError as error:
+            raise RuntimeError(
+                f"cannot read subscription URL file {settings.subscription_url_file}: {error}"
+            ) from error
+        return normalize_subscription_url(raw)
+    raise RuntimeError("no subscription URL configured in settings or command-line arguments")
+
+
 def fetch_subscription(
     url: str,
     user_agent: str,
-    timeout: int = FETCH_TIMEOUT_SECONDS,
-    retries: int = FETCH_RETRIES,
+    timeout: float = FETCH_TIMEOUT_SECONDS,
+    retry_delays: tuple[float, ...] = FETCH_RETRY_DELAYS,
 ) -> bytes:
     if not is_http_url(url):
         raise ValueError("subscription URL must use http or https")
 
+    deadline = time.monotonic() + timeout
+    remaining = timeout
     last_error = "unknown error"
-    for attempt in range(retries + 1):
+
+    for attempt in range(len(retry_delays) + 1):
+        # A fresh opener picks up OS system proxy changes between attempts.
         request = Request(url, headers={"User-Agent": user_agent})
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with build_opener().open(request, timeout=remaining) as response:
                 return response.read()
         except HTTPError as error:
             last_error = f"HTTP {error.code}"
@@ -310,30 +750,91 @@ def fetch_subscription(
         except (TimeoutError, OSError) as error:
             last_error = f"network error: {error}"
 
-        if attempt < retries:
-            time.sleep(min(2**attempt, 4))
+        if attempt == len(retry_delays):
+            break
+        delay = retry_delays[attempt]
+        if time.monotonic() + delay >= deadline:
+            break
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
 
     raise RuntimeError(f"could not download subscription ({last_error})")
 
 
-def check_config_with_sing_box(output_path: Path, sing_box_bin: str | None) -> None:
-    candidate = sing_box_bin or os.environ.get("SING_BOX_BIN") or shutil.which("sing-box")
-    if not candidate:
-        raise RuntimeError("sing-box core was not found; use --sing-box PATH")
+class SingBoxValidator:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._verified_bins: set[str] = set()
+        self._logged_missing = False
 
-    version_result = subprocess.run(
-        [candidate, "version"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    combined = (version_result.stdout or "") + (version_result.stderr or "")
-    if "sing-box version" not in combined:
-        raise RuntimeError(f"{candidate} does not appear to be the sing-box command-line core")
+    def find_binary(self, explicit: str | None = None) -> str | None:
+        candidate = explicit or os.environ.get("SING_BOX_BIN") or shutil.which("sing-box")
+        if candidate:
+            return candidate
+        if sys.platform == "darwin":
+            for path in MACOS_HOMEBREW_SING_BOX_PATHS:
+                if os.access(path, os.X_OK):
+                    return path
+        return None
 
-    check_result = subprocess.run([candidate, "check", "-c", str(output_path)], check=False)
-    if check_result.returncode != 0:
-        raise RuntimeError(f"sing-box check failed with exit code {check_result.returncode}")
+    def _ensure_valid_binary(self, candidate: str) -> None:
+        with self._lock:
+            if candidate in self._verified_bins:
+                return
+        try:
+            version_result = subprocess.run(
+                [candidate, "version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as error:
+            raise RuntimeError(f"failed to execute sing-box binary {candidate}: {error}") from error
+        combined = (version_result.stdout or "") + (version_result.stderr or "")
+        if "sing-box version" not in combined:
+            raise RuntimeError(f"{candidate} does not appear to be the sing-box command-line core")
+        with self._lock:
+            self._verified_bins.add(candidate)
+
+    def check_bytes(
+        self,
+        content: bytes,
+        mode: str,
+        explicit_bin: str | None = None,
+        logger: Logger | None = None,
+    ) -> bool:
+        mode = validate_check_mode(mode)
+        if mode == "never":
+            return False
+
+        candidate = self.find_binary(explicit_bin)
+        if not candidate:
+            if mode == "always":
+                raise RuntimeError("sing-box CLI was not found; install sing-box or set --sing-box")
+            with self._lock:
+                should_log = not self._logged_missing
+                self._logged_missing = True
+            if should_log and logger is not None:
+                logger.log("sing-box CLI not found; skipping config validation (check=auto)")
+            return False
+
+        self._ensure_valid_binary(candidate)
+        with tempfile.TemporaryDirectory(prefix="sing-box-check-") as temp_dir:
+            temp_path = Path(temp_dir) / "config.json"
+            temp_path.write_bytes(content)
+            result = subprocess.run(
+                [candidate, "check", "-c", str(temp_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            suffix = f": {detail}" if detail else f" (exit code {result.returncode})"
+            raise RuntimeError(f"sing-box check failed{suffix}")
+        return True
 
 
 class Logger:
@@ -361,6 +862,113 @@ class Logger:
                     pass
 
 
+@dataclass(frozen=True)
+class CliOverrides:
+    source_url: str | None = None
+    source_file: Path | None = None
+    user_agent: str | None = None
+    check: str | None = None
+    sing_box_bin: str | None = None
+    tailscale_enabled: bool | None = None
+    tailscale_state_dir: str | None = None
+    internal_dns_enabled: bool | None = None
+    internal_dns_server: str | None = None
+    real_ip_proxy_enabled: bool | None = None
+    log_level: str | None = None
+
+
+@dataclass(frozen=True)
+class RequestOverrides:
+    user_agent: str = DEFAULT_USER_AGENT
+    tailscale_enabled: bool | None = None
+    internal_dns_enabled: bool | None = None
+    real_ip_proxy_enabled: bool | None = None
+    log_level: str | None = None
+
+
+def build_effective_request(
+    settings: AppSettings,
+    cli: CliOverrides,
+    req: RequestOverrides,
+) -> tuple[str, str, PatchOptions, str, str | None]:
+    url = resolve_subscription_url(settings, cli.source_url, cli.source_file)
+    user_agent = cli.user_agent or settings.user_agent or req.user_agent or DEFAULT_USER_AGENT
+
+    ts_enabled = settings.tailscale.enabled
+    if cli.tailscale_enabled is not None:
+        ts_enabled = cli.tailscale_enabled
+    if req.tailscale_enabled is not None:
+        ts_enabled = req.tailscale_enabled
+
+    ts_state_dir = cli.tailscale_state_dir or settings.tailscale.state_directory
+    tailscale = TailscaleSettings(
+        enabled=ts_enabled,
+        state_directory=ts_state_dir,
+        auth_key=settings.tailscale.auth_key,
+        auth_key_file=settings.tailscale.auth_key_file,
+    )
+
+    internal_enabled = settings.internal_dns.enabled
+    if cli.internal_dns_enabled is not None:
+        internal_enabled = cli.internal_dns_enabled
+    if req.internal_dns_enabled is not None:
+        internal_enabled = req.internal_dns_enabled
+    internal_server = cli.internal_dns_server or settings.internal_dns.server
+    internal_dns = InternalDnsSettings(
+        enabled=internal_enabled,
+        server=internal_server,
+        domain_suffix=settings.internal_dns.domain_suffix,
+    )
+
+    real_ip_enabled = settings.real_ip_proxy.enabled
+    if cli.real_ip_proxy_enabled is not None:
+        real_ip_enabled = cli.real_ip_proxy_enabled
+    if req.real_ip_proxy_enabled is not None:
+        real_ip_enabled = req.real_ip_proxy_enabled
+    real_ip_proxy = RealIpProxySettings(
+        enabled=real_ip_enabled,
+        domain_suffix=settings.real_ip_proxy.domain_suffix,
+    )
+
+    log_level = validate_log_level(req.log_level if req.log_level is not None else cli.log_level)
+    options = PatchOptions(
+        tailscale=tailscale,
+        internal_dns=internal_dns,
+        real_ip_proxy=real_ip_proxy,
+        log_level=log_level,
+    )
+
+    check_mode = validate_check_mode(cli.check or settings.check)
+    sing_box_bin = cli.sing_box_bin or settings.sing_box_bin or None
+    return url, user_agent, options, check_mode, sing_box_bin
+
+
+def compute_cache_key(url: str, user_agent: str, options: PatchOptions) -> str:
+    auth_key = resolve_tailscale_auth_key(options.tailscale)
+    auth_key_digest = hashlib.sha256(auth_key.encode("utf-8")).hexdigest()[:16] if auth_key else ""
+    payload = {
+        "url": url,
+        "user_agent": user_agent,
+        "log_level": options.log_level,
+        "tailscale": {
+            "enabled": options.tailscale.enabled,
+            "state_directory": options.tailscale.state_directory,
+            "auth_key_digest": auth_key_digest,
+        },
+        "internal_dns": {
+            "enabled": options.internal_dns.enabled,
+            "server": options.internal_dns.server,
+            "domain_suffix": list(options.internal_dns.domain_suffix),
+        },
+        "real_ip_proxy": {
+            "enabled": options.real_ip_proxy.enabled,
+            "domain_suffix": list(options.real_ip_proxy.domain_suffix),
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 class Generation:
     def __init__(self) -> None:
         self.finished = threading.Event()
@@ -369,64 +977,74 @@ class Generation:
 
 
 class Generator:
-    """Runs at most one fetch/enhance job at a time; concurrent requests share it."""
+    """Runs at most one fetch/enhance/check job per cache key concurrently."""
 
     def __init__(
         self,
-        source_url: str | None,
-        source_file: Path | None,
-        lab_dns: str,
-        user_agent: str,
+        settings_path: Path | None,
+        cli_overrides: CliOverrides,
         cache_dir: Path,
         logger: Logger,
+        validator: SingBoxValidator | None = None,
     ) -> None:
-        self._source_url = source_url
-        self._source_file = source_file
-        self._lab_dns = lab_dns
-        self._user_agent = user_agent
+        self._settings_path = settings_path
+        self._cli_overrides = cli_overrides
         self._cache_dir = cache_dir
         self._logger = logger
+        self._validator = validator or SingBoxValidator()
         self._lock = threading.Lock()
-        self._current: Generation | None = None
+        self._in_flight: dict[str, Generation] = {}
 
-    def _read_url(self) -> str:
-        if self._source_file is not None:
-            try:
-                raw = self._source_file.read_text(encoding="utf-8-sig")
-            except OSError as error:
-                raise RuntimeError(f"could not read source URL file: {error}") from error
-            return normalize_subscription_url(raw)
-        if self._source_url is None:
-            raise RuntimeError("no subscription source configured")
-        return normalize_subscription_url(self._source_url)
+    def _cache_path(self, cache_key: str) -> Path:
+        return self._cache_dir / f"config-{cache_key}.json"
 
-    def _cache_path(self, url: str) -> Path:
-        key = hashlib.sha256(f"{url}\n{self._lab_dns}".encode("utf-8")).hexdigest()[:16]
-        return self._cache_dir / f"config-{key}.json"
-
-    def _load_cache(self) -> bytes | None:
+    def _load_cache(self, cache_key: str) -> bytes | None:
         try:
-            return self._cache_path(self._read_url()).read_bytes()
-        except (OSError, RuntimeError, ValueError):
+            return self._cache_path(cache_key).read_bytes()
+        except OSError:
             return None
 
-    def _store_cache(self, url: str, content: bytes) -> None:
-        atomic_write_bytes(self._cache_path(url), content)
+    def _store_cache(self, cache_key: str, content: bytes) -> None:
+        atomic_write_bytes(self._cache_path(cache_key), content)
 
-    def _start(self) -> Generation:
+    def _start(
+        self,
+        cache_key: str,
+        url: str,
+        user_agent: str,
+        options: PatchOptions,
+        check_mode: str,
+        sing_box_bin: str | None,
+    ) -> Generation:
         with self._lock:
-            if self._current is None:
-                self._current = Generation()
-                threading.Thread(target=self._run, args=(self._current,), daemon=True).start()
-            return self._current
+            existing = self._in_flight.get(cache_key)
+            if existing is not None:
+                return existing
+            generation = Generation()
+            self._in_flight[cache_key] = generation
+            threading.Thread(
+                target=self._run,
+                args=(cache_key, generation, url, user_agent, options, check_mode, sing_box_bin),
+                daemon=True,
+            ).start()
+            return generation
 
-    def _run(self, generation: Generation) -> None:
+    def _run(
+        self,
+        cache_key: str,
+        generation: Generation,
+        url: str,
+        user_agent: str,
+        options: PatchOptions,
+        check_mode: str,
+        sing_box_bin: str | None,
+    ) -> None:
         try:
-            url = self._read_url()
-            raw = fetch_subscription(url, self._user_agent)
-            content = enhance_config_bytes(raw, self._lab_dns)
+            raw = fetch_subscription(url, user_agent)
+            content = enhance_config_bytes(raw, options)
+            self._validator.check_bytes(content, check_mode, sing_box_bin, self._logger)
             try:
-                self._store_cache(url, content)
+                self._store_cache(cache_key, content)
             except OSError as error:
                 self._logger.log(f"could not save cached config: {error}")
             generation.content = content
@@ -435,22 +1053,29 @@ class Generator:
             self._logger.log(f"generation failed: {error}")
         finally:
             with self._lock:
-                self._current = None
+                self._in_flight.pop(cache_key, None)
             generation.finished.set()
 
-    def config_for_request(self) -> bytes:
-        generation = self._start()
+    def config_for_request(self, req: RequestOverrides) -> bytes:
+        settings = load_settings(self._settings_path)
+        url, user_agent, options, check_mode, sing_box_bin = build_effective_request(
+            settings,
+            self._cli_overrides,
+            req,
+        )
+        cache_key = compute_cache_key(url, user_agent, options)
+        generation = self._start(cache_key, url, user_agent, options, check_mode, sing_box_bin)
         generation.finished.wait(FRESH_WAIT_SECONDS)
         if generation.content is not None:
             return generation.content
-        cached = self._load_cache()
+        cached = self._load_cache(cache_key)
         if cached is not None:
             reason = "generation failed" if generation.error else "generation is still running"
             self._logger.log(f"serving cached config: {reason}")
             return cached
         generation.finished.wait()
         if generation.content is None:
-            raise RuntimeError("no configuration is available")
+            raise RuntimeError(str(generation.error or "no configuration is available"))
         return generation.content
 
 
@@ -459,9 +1084,29 @@ class LocalSubscriptionServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def parse_request_overrides(query_string: str, user_agent: str) -> RequestOverrides:
+    params = parse_qs(query_string)
+
+    def opt_bool(name: str) -> bool | None:
+        values = params.get(name)
+        if not values:
+            return None
+        return parse_bool_query(values[0], name)
+
+    log_values = params.get("log")
+    log_level = validate_log_level(log_values[0]) if log_values else None
+    return RequestOverrides(
+        user_agent=select_forwarded_user_agent(user_agent),
+        tailscale_enabled=opt_bool("ts"),
+        internal_dns_enabled=opt_bool("internal"),
+        real_ip_proxy_enabled=opt_bool("real_ip"),
+        log_level=log_level,
+    )
+
+
 def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        server_version = "sing-box-local-subscription/2"
+        server_version = "sing-box-profile/3"
 
         def handle(self) -> None:
             try:
@@ -470,18 +1115,28 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
                 logger.log(f"{self.address_string()} - client disconnected before response")
 
         def do_GET(self) -> None:
-            path = urlsplit(self.path).path
+            parsed = urlsplit(self.path)
+            path = parsed.path
             if path == "/health":
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
-            if path != "/config.json":
+            if path not in {"/", "/config.json"}:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             try:
-                content = generator.config_for_request()
-            except RuntimeError:
+                req = parse_request_overrides(
+                    parsed.query,
+                    self.headers.get("User-Agent", DEFAULT_USER_AGENT),
+                )
+            except ValueError as error:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(error))
+                return
+            try:
+                content = generator.config_for_request(req)
+            except (RuntimeError, ValueError) as error:
+                logger.log(f"{self.address_string()} - request failed: {error}")
                 self.send_error(HTTPStatus.BAD_GATEWAY, "subscription generation failed")
                 return
             self.send_response(HTTPStatus.OK)
@@ -497,75 +1152,120 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
     return Handler
 
 
+def _discover_settings_path(explicit: str | None) -> Path | None:
+    if explicit:
+        path = Path(explicit).resolve()
+        if not path.is_file():
+            raise RuntimeError(f"settings file does not exist: {path}")
+        return path
+    return DEFAULT_SETTINGS_FILE if DEFAULT_SETTINGS_FILE.is_file() else None
+
+
+def _cli_overrides_from_args(args: argparse.Namespace) -> CliOverrides:
+    source_file = Path(args.source_file).resolve() if getattr(args, "source_file", None) else None
+    return CliOverrides(
+        source_url=getattr(args, "source_url", None),
+        source_file=source_file,
+        user_agent=getattr(args, "user_agent", None),
+        check=getattr(args, "check", None),
+        sing_box_bin=getattr(args, "sing_box", None),
+        tailscale_enabled=getattr(args, "tailscale", None),
+        tailscale_state_dir=getattr(args, "tailscale_state_dir", None),
+        internal_dns_enabled=getattr(args, "internal_dns", None),
+        internal_dns_server=getattr(args, "lab_dns", None),
+        real_ip_proxy_enabled=getattr(args, "real_ip_proxy", None),
+        log_level=getattr(args, "log_level", None),
+    )
+
+
 def command_enhance(args: argparse.Namespace) -> int:
     if args.source == args.output:
         raise ValueError("SOURCE and OUTPUT must be different files")
-    validate_ip(args.lab_dns)
+
+    settings_path = _discover_settings_path(args.settings)
+    settings = load_settings(settings_path)
+    cli = _cli_overrides_from_args(args)
+    req = RequestOverrides(user_agent=args.user_agent or settings.user_agent or DEFAULT_USER_AGENT)
+
+    # Resolve patch options without requiring a subscription URL when SOURCE is a local file.
+    _, user_agent, options, check_mode, sing_box_bin = build_effective_request(
+        settings,
+        CliOverrides(
+            source_url="https://placeholder.invalid/" if not is_http_url(args.source) else args.source,
+            user_agent=cli.user_agent,
+            check=cli.check,
+            sing_box_bin=cli.sing_box_bin,
+            tailscale_enabled=cli.tailscale_enabled,
+            tailscale_state_dir=cli.tailscale_state_dir,
+            internal_dns_enabled=cli.internal_dns_enabled,
+            internal_dns_server=cli.internal_dns_server,
+            real_ip_proxy_enabled=cli.real_ip_proxy_enabled,
+            log_level=cli.log_level,
+        ),
+        req,
+    )
+    if args.check is None and not args.sing_box:
+        # In enhance mode, check only when requested or configured to "always".
+        if check_mode == "auto":
+            check_mode = "never"
+    elif args.sing_box and args.check is None:
+        check_mode = "always"
 
     if is_http_url(args.source):
-        raw = fetch_subscription(args.source, args.user_agent)
+        raw = fetch_subscription(args.source, user_agent)
     else:
         source_path = Path(args.source)
         try:
             raw = source_path.read_bytes()
         except OSError as error:
-            raise RuntimeError(f"cannot read source: {source_path} ({error})") from error
+            raise RuntimeError(f"cannot read source {source_path}: {error}") from error
 
-    rendered = enhance_config_bytes(raw, args.lab_dns)
+    rendered = enhance_config_bytes(raw, options)
+    validator = SingBoxValidator()
+    validator.check_bytes(rendered, check_mode, sing_box_bin)
 
     if args.output == "-":
-        if args.check or args.sing_box:
-            raise ValueError("--check requires a file OUTPUT")
         sys.stdout.buffer.write(rendered)
         sys.stdout.buffer.flush()
         return 0
 
     output_path = Path(args.output)
     atomic_write_bytes(output_path, rendered)
-
-    if args.check or args.sing_box:
-        check_config_with_sing_box(output_path, args.sing_box)
-
     if not args.quiet and os.environ.get("QUIET") != "1" and sys.stderr is not None:
         print(f"Generated {output_path}", file=sys.stderr)
     return 0
 
 
 def command_serve(args: argparse.Namespace) -> int:
-    validate_ip(args.lab_dns)
-    if args.source_file:
-        source_file: Path | None = Path(args.source_file).resolve()
-        if not source_file.is_file():
-            raise RuntimeError(f"cannot read source URL file: {source_file}")
-        source_url: str | None = None
-    elif args.source_url:
-        source_url = args.source_url
-        source_file = None
-    else:
-        raise ValueError("SOURCE_URL or --source-file is required")
+    settings_path = _discover_settings_path(args.settings)
+    settings = load_settings(settings_path)
+    cli = _cli_overrides_from_args(args)
 
+    # Validate source configuration early so misconfigured startups fail fast.
+    resolve_subscription_url(settings, cli.source_url, cli.source_file)
+
+    listen = args.listen or settings.listen
+    port = args.port if args.port is not None else settings.port
     cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
     log_file = Path(args.log_file) if args.log_file else None
     logger = Logger(log_file)
     generator = Generator(
-        source_url=source_url,
-        source_file=source_file,
-        lab_dns=args.lab_dns,
-        user_agent=args.user_agent,
+        settings_path=settings_path,
+        cli_overrides=cli,
         cache_dir=cache_dir,
         logger=logger,
     )
 
     try:
         server = LocalSubscriptionServer(
-            (args.listen, args.port),
+            (listen, port),
             make_handler(generator, logger),
         )
     except OSError as error:
-        logger.log(f"failed to bind http://{args.listen}:{args.port}: {error}")
-        raise RuntimeError(f"failed to bind http://{args.listen}:{args.port}: {error}") from error
+        logger.log(f"failed to bind http://{listen}:{port}: {error}")
+        raise RuntimeError(f"failed to bind http://{listen}:{port}: {error}") from error
 
-    logger.log(f"Local subscription: http://{args.listen}:{args.port}/config.json")
+    logger.log(f"Local subscription: http://{listen}:{port}/config.json (and http://{listen}:{port}/)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -587,40 +1287,42 @@ def _validate_no_quotes(value: str, label: str) -> str:
     return value
 
 
-def command_install_task(args: argparse.Namespace) -> int:
-    if os.name != "nt":
-        raise RuntimeError("Windows Task Scheduler is only available on Windows")
+def _build_service_serve_args(
+    script_path: Path,
+    settings_path: Path | None,
+    source_file: Path | None,
+    listen: str,
+    port: int,
+    log_file: Path,
+) -> list[str]:
+    argv = [str(script_path), "serve"]
+    if settings_path is not None:
+        argv.extend(["--settings", str(settings_path)])
+    if source_file is not None:
+        argv.extend(["--source-file", str(source_file)])
+    argv.extend(["--listen", listen, "--port", str(port), "--log-file", str(log_file)])
+    return argv
 
-    validate_ip(args.lab_dns)
+
+def _install_windows_service(
+    service_name: str,
+    serve_args: list[str],
+    working_dir: Path,
+    listen: str,
+    port: int,
+    force: bool,
+    start_now: bool,
+) -> int:
     powershell = shutil.which("powershell.exe") or shutil.which("powershell")
     if not powershell:
         raise RuntimeError("Windows PowerShell was not found")
 
-    script_path = Path(__file__).resolve()
-    source_file = Path(args.source_file).resolve()
-    if not source_file.is_file():
-        raise RuntimeError(f"Subscription URL file does not exist: {source_file}")
-
     python_exe = _windows_pythonw_executable()
-    log_file = default_cache_dir() / "sync.log"
+    _validate_no_quotes(str(python_exe), "Python path")
+    for item in serve_args:
+        _validate_no_quotes(item, "Service argument")
 
-    for value, label in (
-        (str(python_exe), "Python path"),
-        (str(script_path), "Script path"),
-        (str(source_file), "Subscription URL file path"),
-        (str(log_file), "Log file path"),
-    ):
-        _validate_no_quotes(value, label)
-
-    task_arguments = (
-        f'"{script_path}" serve'
-        f' --source-file "{source_file}"'
-        f' --lab-dns "{args.lab_dns}"'
-        f' --listen "{args.listen}"'
-        f" --port {args.port}"
-        f' --log-file "{log_file}"'
-    )
-
+    task_arguments = " ".join(f'"{item}"' if (" " in item or "\\" in item) else item for item in serve_args)
     ps_script = """
 [CmdletBinding()]
 param(
@@ -686,8 +1388,7 @@ $registeredTask = Get-ScheduledTask -TaskName $TaskName
     Executable = $PythonExe
 } | Format-List
 """
-
-    local_url = f"http://{args.listen}:{args.port}/config.json"
+    local_url = f"http://{listen}:{port}/config.json"
     with tempfile.TemporaryDirectory(prefix="sing-box-install-") as temp_dir:
         ps_file = Path(temp_dir) / "install.ps1"
         ps_file.write_text(ps_script, encoding="utf-8")
@@ -701,34 +1402,371 @@ $registeredTask = Get-ScheduledTask -TaskName $TaskName
             "-File",
             str(ps_file),
             "-TaskName",
-            args.task_name,
+            service_name,
             "-PythonExe",
             str(python_exe),
             "-TaskArguments",
             task_arguments,
             "-WorkingDirectory",
-            str(script_path.parent),
+            str(working_dir),
             "-LocalUrl",
             local_url,
             "-ListenAddress",
-            args.listen,
+            listen,
             "-ListenPort",
-            str(args.port),
+            str(port),
         ]
-        if args.force:
+        if force:
             command.append("-Force")
-        if args.start:
+        if start_now:
             command.append("-StartNow")
-
         result = subprocess.run(command, check=False)
         return result.returncode
+
+
+def _uninstall_windows_service(service_name: str) -> int:
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise RuntimeError("Windows PowerShell was not found")
+
+    ps_script = """
+param([Parameter(Mandatory)][string]$TaskName)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if (-not $task) {
+    Write-Output "Scheduled task '$TaskName' is not installed."
+    exit 0
+}
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+Write-Output "Removed scheduled task '$TaskName'."
+"""
+    with tempfile.TemporaryDirectory(prefix="sing-box-uninstall-") as temp_dir:
+        ps_file = Path(temp_dir) / "uninstall.ps1"
+        ps_file.write_text(ps_script, encoding="utf-8")
+        result = subprocess.run(
+            [
+                powershell,
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps_file),
+                "-TaskName",
+                service_name,
+            ],
+            check=False,
+        )
+        return result.returncode
+
+
+def _macos_launch_agent_path(label: str) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def _macos_bootout_and_wait(uid: int, label: str) -> None:
+    target = f"gui/{uid}/{label}"
+    check = subprocess.run(["launchctl", "print", target], capture_output=True, check=False)
+    if check.returncode != 0:
+        return
+    subprocess.run(["launchctl", "bootout", target], capture_output=True, check=False)
+    # bootout returns before launchd finishes unloading; bootstrapping inside
+    # that window fails with "Input/output error".
+    for _ in range(40):
+        probe = subprocess.run(["launchctl", "print", target], capture_output=True, check=False)
+        if probe.returncode != 0:
+            break
+        time.sleep(0.25)
+
+
+def build_macos_plist_bytes(
+    label: str,
+    python_exe: Path,
+    serve_args: list[str],
+    working_dir: Path,
+    log_file: Path,
+) -> bytes:
+    payload = {
+        "Label": label,
+        "ProgramArguments": [str(python_exe), *serve_args],
+        "WorkingDirectory": str(working_dir),
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(log_file),
+        "StandardErrorPath": str(log_file),
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+
+
+def _install_macos_service(
+    label: str,
+    serve_args: list[str],
+    working_dir: Path,
+    listen: str,
+    port: int,
+    log_file: Path,
+    force: bool,
+    start_now: bool,
+) -> int:
+    plist_path = _macos_launch_agent_path(label)
+    if plist_path.exists() and not force:
+        raise RuntimeError(f"LaunchAgent '{label}' already exists. Use --force to replace it.")
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    python_exe = Path(sys.executable).resolve()
+    plist_bytes = build_macos_plist_bytes(label, python_exe, serve_args, working_dir, log_file)
+    atomic_write_bytes(plist_path, plist_bytes)
+
+    uid = os.getuid()
+    _macos_bootout_and_wait(uid, label)
+    if start_now:
+        result = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"launchctl bootstrap failed: {detail}")
+
+    print(f"Installed LaunchAgent {label}: http://{listen}:{port}/config.json")
+    return 0
+
+
+def _uninstall_macos_service(label: str) -> int:
+    uid = os.getuid()
+    _macos_bootout_and_wait(uid, label)
+    plist_path = _macos_launch_agent_path(label)
+    if plist_path.exists():
+        plist_path.unlink()
+    print(f"Removed LaunchAgent {label}")
+    return 0
+
+
+def _linux_unit_path(service_name: str) -> Path:
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(config_home) if config_home else Path.home() / ".config"
+    return base / "systemd" / "user" / f"{service_name}.service"
+
+
+def _systemd_quote(arg: str) -> str:
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"' if any(ch.isspace() or ch in '"\\' for ch in arg) else arg
+
+
+def build_linux_systemd_unit(
+    python_exe: Path,
+    serve_args: list[str],
+    working_dir: Path,
+) -> str:
+    exec_start = " ".join(_systemd_quote(part) for part in [str(python_exe), *serve_args])
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=Local sing-box subscription enhancer",
+            "After=network-online.target",
+            "",
+            "[Service]",
+            "Type=simple",
+            f"WorkingDirectory={_systemd_quote(str(working_dir))}",
+            f"ExecStart={exec_start}",
+            "Restart=on-failure",
+            "RestartSec=3",
+            "",
+            "[Install]",
+            "WantedBy=default.target",
+            "",
+        ]
+    )
+
+
+def _install_linux_service(
+    service_name: str,
+    serve_args: list[str],
+    working_dir: Path,
+    listen: str,
+    port: int,
+    log_file: Path,
+    force: bool,
+    start_now: bool,
+) -> int:
+    if not shutil.which("systemctl"):
+        raise RuntimeError("systemctl was not found")
+
+    unit_path = _linux_unit_path(service_name)
+    if unit_path.exists() and not force:
+        raise RuntimeError(f"systemd user unit '{service_name}' already exists. Use --force to replace it.")
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    python_exe = Path(sys.executable).resolve()
+    unit_content = build_linux_systemd_unit(python_exe, serve_args, working_dir).encode("utf-8")
+    atomic_write_bytes(unit_path, unit_content)
+
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    enable_cmd = ["systemctl", "--user", "enable"]
+    if start_now:
+        enable_cmd.append("--now")
+    enable_cmd.append(f"{service_name}.service")
+    subprocess.run(enable_cmd, check=True)
+    if start_now and force:
+        subprocess.run(["systemctl", "--user", "restart", f"{service_name}.service"], check=True)
+
+    print(f"Installed systemd user unit {service_name}.service: http://{listen}:{port}/config.json")
+    return 0
+
+
+def _uninstall_linux_service(service_name: str) -> int:
+    unit_path = _linux_unit_path(service_name)
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", f"{service_name}.service"],
+            capture_output=True,
+            check=False,
+        )
+    if unit_path.exists():
+        unit_path.unlink()
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+    print(f"Removed systemd user unit {service_name}.service")
+    return 0
+
+
+def _default_service_identifier() -> str:
+    return DEFAULT_MACOS_LABEL if sys.platform == "darwin" else DEFAULT_SERVICE_NAME
+
+
+def command_install_service(args: argparse.Namespace) -> int:
+    settings_path = _discover_settings_path(args.settings)
+    settings = load_settings(settings_path)
+    source_file = Path(args.source_file).resolve() if args.source_file else None
+    if source_file is not None and not source_file.is_file():
+        raise RuntimeError(f"subscription URL file does not exist: {source_file}")
+    resolve_subscription_url(settings, explicit_file=source_file)
+
+    listen = args.listen or settings.listen
+    port = args.port if args.port is not None else settings.port
+    script_path = Path(__file__).resolve()
+    log_file = Path(args.log_file).resolve() if args.log_file else default_cache_dir() / "sync.log"
+    serve_args = _build_service_serve_args(
+        script_path=script_path,
+        settings_path=settings_path,
+        source_file=source_file,
+        listen=listen,
+        port=port,
+        log_file=log_file,
+    )
+    service_name = args.name or _default_service_identifier()
+    start_now = not args.no_start
+
+    if os.name == "nt":
+        return _install_windows_service(
+            service_name=service_name,
+            serve_args=serve_args,
+            working_dir=script_path.parent,
+            listen=listen,
+            port=port,
+            force=args.force,
+            start_now=start_now,
+        )
+    if sys.platform == "darwin":
+        return _install_macos_service(
+            label=service_name,
+            serve_args=serve_args,
+            working_dir=script_path.parent,
+            listen=listen,
+            port=port,
+            log_file=log_file,
+            force=args.force,
+            start_now=start_now,
+        )
+    if sys.platform.startswith("linux"):
+        return _install_linux_service(
+            service_name=service_name,
+            serve_args=serve_args,
+            working_dir=script_path.parent,
+            listen=listen,
+            port=port,
+            log_file=log_file,
+            force=args.force,
+            start_now=start_now,
+        )
+    raise RuntimeError(f"unsupported platform for service installation: {sys.platform}")
+
+
+def command_uninstall_service(args: argparse.Namespace) -> int:
+    service_name = args.name or _default_service_identifier()
+    if os.name == "nt":
+        return _uninstall_windows_service(service_name)
+    if sys.platform == "darwin":
+        return _uninstall_macos_service(service_name)
+    if sys.platform.startswith("linux"):
+        return _uninstall_linux_service(service_name)
+    raise RuntimeError(f"unsupported platform for service uninstallation: {sys.platform}")
+
+
+def _add_feature_override_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--settings",
+        metavar="FILE",
+        help="Path to settings JSON (defaults to settings.json next to this script if present)",
+    )
+    parser.add_argument(
+        "--tailscale",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Tailscale endpoint patching",
+    )
+    parser.add_argument(
+        "--tailscale-state-dir",
+        metavar="PATH",
+        help="Override Tailscale endpoint state_directory",
+    )
+    parser.add_argument(
+        "--internal-dns",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable internal DNS and direct route patching",
+    )
+    parser.add_argument(
+        "--lab-dns",
+        metavar="IP",
+        help="Override internal DNS server IP",
+    )
+    parser.add_argument(
+        "--real-ip-proxy",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable pre-fakeip real-IP DNS rules",
+    )
+    parser.add_argument(
+        "--check",
+        nargs="?",
+        const="always",
+        choices=VALID_CHECK_MODES,
+        default=None,
+        help="sing-box check mode: auto, always, or never (flag without value means always)",
+    )
+    parser.add_argument(
+        "--sing-box",
+        metavar="PATH",
+        help="Explicit path to sing-box CLI binary",
+    )
+    parser.add_argument(
+        "--user-agent",
+        help="Override User-Agent sent to upstream subscription",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Enhance sing-box subscriptions with internal lab DNS and real-IP "
-            "pre-fakeip rules, serve them locally, or install Windows autostart."
+            "Enhance sing-box subscriptions with configurable Tailscale, internal DNS, "
+            "and real-IP rules; serve them locally; or manage cross-platform autostart."
         )
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -736,91 +1774,42 @@ def build_parser() -> argparse.ArgumentParser:
     enhance = subparsers.add_parser("enhance", help="Generate an enhanced sing-box JSON profile")
     enhance.add_argument("source", metavar="SOURCE", help="Local JSON file or HTTP(S) URL")
     enhance.add_argument("output", metavar="OUTPUT", help="Output file path, or '-' for stdout")
-    enhance.add_argument(
-        "--lab-dns",
-        default=os.environ.get("LAB_DNS", DEFAULT_LAB_DNS),
-        help="Internal DNS server for lab domains (default: %(default)s)",
-    )
-    enhance.add_argument(
-        "--check",
-        action="store_true",
-        help="Validate OUTPUT with sing-box found in PATH or SING_BOX_BIN",
-    )
-    enhance.add_argument(
-        "--sing-box",
-        metavar="PATH",
-        help="Validate OUTPUT with the specified sing-box core",
-    )
+    _add_feature_override_args(enhance)
+    enhance.add_argument("--log-level", help="Override sing-box log.level")
     enhance.add_argument("-q", "--quiet", action="store_true", help="Suppress output message")
-    enhance.add_argument(
-        "--user-agent",
-        default=os.environ.get("SUBSCRIPTION_USER_AGENT", DEFAULT_USER_AGENT),
-        help="User-Agent for HTTP(S) sources (default: %(default)s)",
-    )
     enhance.set_defaults(handler=command_enhance)
 
     serve = subparsers.add_parser("serve", help="Serve the enhanced subscription over local HTTP")
-    source_group = serve.add_mutually_exclusive_group(required=True)
+    source_group = serve.add_mutually_exclusive_group()
     source_group.add_argument("source_url", nargs="?", metavar="SOURCE_URL", help="Upstream URL")
     source_group.add_argument("--source-file", metavar="FILE", help="File containing upstream URL")
-    serve.add_argument(
-        "--lab-dns",
-        default=os.environ.get("LAB_DNS", DEFAULT_LAB_DNS),
-        help="Internal DNS server for lab domains (default: %(default)s)",
-    )
-    serve.add_argument(
-        "--listen",
-        default=os.environ.get("LISTEN_ADDRESS", DEFAULT_LISTEN_ADDRESS),
-        help="Listen address (default: %(default)s)",
-    )
-    serve.add_argument(
-        "--port",
-        type=validate_port,
-        default=int(os.environ.get("LISTEN_PORT", str(DEFAULT_LISTEN_PORT))),
-        help="Listen port (default: %(default)s)",
-    )
-    serve.add_argument(
-        "--user-agent",
-        default=os.environ.get("SUBSCRIPTION_USER_AGENT", DEFAULT_USER_AGENT),
-        help="User-Agent for HTTP(S) sources (default: %(default)s)",
-    )
+    _add_feature_override_args(serve)
+    serve.add_argument("--listen", help="Override listen address")
+    serve.add_argument("--port", type=validate_port, help="Override listen port")
     serve.add_argument("--cache-dir", metavar="DIR", help="Override cache directory")
     serve.add_argument("--log-file", metavar="FILE", help="Append logs to FILE instead of stderr")
     serve.set_defaults(handler=command_serve)
 
     install = subparsers.add_parser(
-        "install-task",
-        help="Register a Windows Task Scheduler task to run serve at logon",
+        "install-service",
+        help="Install and start user autostart service (Windows/macOS/Linux)",
     )
-    install.add_argument(
-        "--task-name",
-        default=DEFAULT_TASK_NAME,
-        help="Scheduled task name (default: %(default)s)",
+    install.add_argument("--settings", metavar="FILE", help="Path to settings JSON")
+    install.add_argument("--source-file", metavar="FILE", help="Optional upstream URL file override")
+    install.add_argument("--name", help="Service / task / LaunchAgent identifier")
+    install.add_argument("--listen", help="Override listen address")
+    install.add_argument("--port", type=validate_port, help="Override listen port")
+    install.add_argument("--log-file", metavar="FILE", help="Override service log file path")
+    install.add_argument("--force", action="store_true", help="Replace an existing service")
+    install.add_argument("--no-start", action="store_true", help="Register without starting immediately")
+    install.set_defaults(handler=command_install_service)
+
+    uninstall = subparsers.add_parser(
+        "uninstall-service",
+        help="Stop and remove the user autostart service (Windows/macOS/Linux)",
     )
-    install.add_argument(
-        "--source-file",
-        default=str(SCRIPT_DIR / "subscription-url.txt"),
-        help="File containing upstream subscription URL (default: %(default)s)",
-    )
-    install.add_argument(
-        "--lab-dns",
-        default=os.environ.get("LAB_DNS", DEFAULT_LAB_DNS),
-        help="Internal DNS server for lab domains (default: %(default)s)",
-    )
-    install.add_argument(
-        "--listen",
-        default=os.environ.get("LISTEN_ADDRESS", DEFAULT_LISTEN_ADDRESS),
-        help="Listen address (default: %(default)s)",
-    )
-    install.add_argument(
-        "--port",
-        type=validate_port,
-        default=int(os.environ.get("LISTEN_PORT", str(DEFAULT_LISTEN_PORT))),
-        help="Listen port (default: %(default)s)",
-    )
-    install.add_argument("--force", action="store_true", help="Replace an existing task")
-    install.add_argument("--start", action="store_true", help="Start the task immediately")
-    install.set_defaults(handler=command_install_task)
+    uninstall.add_argument("--name", help="Service / task / LaunchAgent identifier")
+    uninstall.set_defaults(handler=command_uninstall_service)
 
     return parser
 
@@ -830,7 +1819,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         if sys.stderr is not None:
             print(f"{Path(sys.argv[0]).name}: {error}", file=sys.stderr)
         return 1

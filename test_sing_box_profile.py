@@ -1,0 +1,465 @@
+import io
+import json
+from pathlib import Path, PurePosixPath
+import plistlib
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import sing_box_profile as sbp
+
+
+def sample_upstream_config(*, ipv6_tun: bool = False, plain_direct: bool = True) -> dict:
+    direct_outbound = {"type": "direct", "tag": "Direct"}
+    if not plain_direct:
+        direct_outbound["routing_mark"] = 1
+    tun = {
+        "type": "tun",
+        "tag": "tun-in",
+        "address": ["172.19.0.1/30", "fd00::1/64"] if ipv6_tun else ["172.19.0.1/30"],
+        "route_exclude_address": [sbp.TS_CIDR, sbp.TS_CIDR6, "10.0.0.0/8"],
+    }
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [tun],
+        "outbounds": [
+            direct_outbound,
+            {"type": "selector", "tag": "Proxy", "outbounds": ["Direct"]},
+        ],
+        "dns": {
+            "servers": [
+                {"type": "https", "tag": "DNS-PROXY", "server": "1.1.1.1", "detour": "Proxy"},
+                {"type": "udp", "tag": "DNS-DIRECT", "server": "223.5.5.5"},
+                {"type": "fakeip", "tag": "DNS-FAKEIP"},
+            ],
+            "rules": [
+                {"query_type": ["A", "AAAA"], "action": "route", "server": "DNS-FAKEIP"},
+            ],
+        },
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "action": "route", "outbound": "Direct"},
+            ],
+        },
+    }
+
+
+class SettingsTests(unittest.TestCase):
+    def test_load_minimal_mac_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_file = root / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "subscription_url_file": "sub.txt",
+                        "tailscale": {"enabled": True},
+                        "internal_dns": {"enabled": False},
+                        "real_ip_proxy": {"enabled": True, "domain_suffix": ["awswaf.com"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            settings = sbp.load_settings(settings_file)
+            self.assertEqual(settings.subscription_url_file, (root / "sub.txt").resolve())
+            self.assertTrue(settings.tailscale.enabled)
+            self.assertEqual(settings.tailscale.state_directory, "tailscale")
+            self.assertFalse(settings.internal_dns.enabled)
+            self.assertTrue(settings.real_ip_proxy.enabled)
+            self.assertEqual(settings.real_ip_proxy.domain_suffix, ("awswaf.com",))
+            self.assertEqual(settings.listen, "127.0.0.1")
+            self.assertEqual(settings.port, 18080)
+            self.assertEqual(settings.check, "auto")
+
+    def test_invalid_internal_dns_ip_raises_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "internal_dns": {
+                            "enabled": True,
+                            "server": "not-an-ip",
+                            "domain_suffix": ["lab.example"],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                sbp.load_settings(settings_file)
+
+
+class PatchTests(unittest.TestCase):
+    def test_combined_tailscale_internal_and_real_ip_patch(self):
+        raw = json.dumps(sample_upstream_config(ipv6_tun=True, plain_direct=True)).encode("utf-8")
+        options = sbp.PatchOptions(
+            tailscale=sbp.TailscaleSettings(enabled=True, state_directory="tailscale", auth_key="tskey-auth-1"),
+            internal_dns=sbp.InternalDnsSettings(
+                enabled=True,
+                server="192.168.1.1",
+                domain_suffix=("lab.example", "office.example"),
+            ),
+            real_ip_proxy=sbp.RealIpProxySettings(
+                enabled=True,
+                domain_suffix=("awswaf.com",),
+            ),
+            log_level="info",
+        )
+        patched = json.loads(sbp.enhance_config_bytes(raw, options).decode("utf-8"))
+
+        self.assertEqual(patched["log"]["level"], "info")
+        self.assertEqual(
+            patched["endpoints"],
+            [
+                {
+                    "type": "tailscale",
+                    "tag": sbp.TS_TAG,
+                    "state_directory": "tailscale",
+                    "auth_key": "tskey-auth-1",
+                }
+            ],
+        )
+
+        # TUN excludes drop Tailscale IPv4 & IPv6 CIDRs while preserving unrelated entries.
+        self.assertEqual(patched["inbounds"][0]["route_exclude_address"], ["10.0.0.0/8"])
+
+        # Plain direct outbound omits detour on LOCAL-INTERNAL-DNS for sing-box 1.12+ compatibility.
+        dns_servers_by_tag = {s["tag"]: s for s in patched["dns"]["servers"]}
+        self.assertIn(sbp.TS_DNS_TAG, dns_servers_by_tag)
+        self.assertIn(sbp.INTERNAL_DNS_TAG, dns_servers_by_tag)
+        self.assertNotIn("detour", dns_servers_by_tag[sbp.INTERNAL_DNS_TAG])
+
+        # DNS rules precede fakeip in deterministic order.
+        dns_rules = patched["dns"]["rules"]
+        self.assertEqual(dns_rules[0]["domain_suffix"], [sbp.TS_SUFFIX])
+        self.assertEqual(dns_rules[0]["server"], sbp.TS_DNS_TAG)
+        self.assertEqual(dns_rules[1]["domain_suffix"], ["lab.example", "office.example"])
+        self.assertEqual(dns_rules[1]["server"], sbp.INTERNAL_DNS_TAG)
+        self.assertTrue(dns_rules[1]["disable_cache"])
+        self.assertEqual(dns_rules[2]["domain_suffix"], ["awswaf.com"])
+        self.assertEqual(dns_rules[2]["server"], "DNS-DIRECT")
+        self.assertEqual(dns_rules[3]["server"], "DNS-FAKEIP")
+
+        # Route rules place ts-ep before ip_is_private and internal domains after sniff.
+        route_rules = patched["route"]["rules"]
+        self.assertEqual(route_rules[0], {"action": "sniff"})
+        self.assertEqual(
+            route_rules[1],
+            {"ip_cidr": [sbp.TS_CIDR, sbp.TS_CIDR6], "action": "route", "outbound": sbp.TS_TAG},
+        )
+        self.assertEqual(
+            route_rules[2],
+            {"domain_suffix": ["lab.example", "office.example"], "action": "route", "outbound": "Direct"},
+        )
+        self.assertEqual(route_rules[3], {"protocol": "dns", "action": "hijack-dns"})
+
+        # Applying the same patch twice is idempotent.
+        reparsed = json.loads(
+            sbp.enhance_config_bytes(json.dumps(patched).encode("utf-8"), options).decode("utf-8")
+        )
+        self.assertEqual(reparsed, patched)
+
+    def test_non_plain_direct_keeps_detour_on_internal_dns(self):
+        raw = json.dumps(sample_upstream_config(plain_direct=False)).encode("utf-8")
+        options = sbp.PatchOptions(
+            internal_dns=sbp.InternalDnsSettings(
+                enabled=True,
+                server="192.168.1.1",
+                domain_suffix=("lab.example",),
+            )
+        )
+        patched = json.loads(sbp.enhance_config_bytes(raw, options).decode("utf-8"))
+        internal_server = next(
+            s for s in patched["dns"]["servers"] if s["tag"] == sbp.INTERNAL_DNS_TAG
+        )
+        self.assertEqual(internal_server["detour"], "Direct")
+
+    def test_tailscale_only_ipv4_skips_ipv6_cidr_and_does_not_add_internal_dns(self):
+        raw = json.dumps(sample_upstream_config(ipv6_tun=False)).encode("utf-8")
+        options = sbp.PatchOptions(tailscale=sbp.TailscaleSettings(enabled=True))
+        patched = json.loads(sbp.enhance_config_bytes(raw, options).decode("utf-8"))
+
+        self.assertEqual(patched["inbounds"][0]["route_exclude_address"], [sbp.TS_CIDR6, "10.0.0.0/8"])
+        self.assertEqual(patched["route"]["rules"][1]["ip_cidr"], [sbp.TS_CIDR])
+        dns_tags = {s["tag"] for s in patched["dns"]["servers"]}
+        self.assertIn(sbp.TS_DNS_TAG, dns_tags)
+        self.assertNotIn(sbp.INTERNAL_DNS_TAG, dns_tags)
+
+    def test_find_direct_dns_skips_tailscale_and_picks_untagged_direct_dns(self):
+        cfg = {
+            "outbounds": [{"type": "direct", "tag": "Direct"}],
+            "dns": {
+                "servers": [
+                    {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "Proxy"},
+                    {"type": "https", "tag": "ali", "server": "223.5.5.5"},
+                    {"type": "fakeip", "tag": "fake"},
+                ],
+                "rules": [],
+            },
+            "route": {"rules": []},
+        }
+        options = sbp.PatchOptions(
+            tailscale=sbp.TailscaleSettings(enabled=True),
+            real_ip_proxy=sbp.RealIpProxySettings(enabled=True, domain_suffix=("awswaf.com",)),
+        )
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), options).decode("utf-8")
+        )
+        real_ip_rule = next(
+            r for r in patched["dns"]["rules"] if r.get("domain_suffix") == ["awswaf.com"]
+        )
+        self.assertEqual(real_ip_rule["server"], "ali")
+
+    def test_route_insertion_splits_tailscale_before_private_and_internal_after_late_sniff(self):
+        cfg = sample_upstream_config()
+        cfg["route"]["rules"] = [
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"ip_is_private": True, "action": "route", "outbound": "Direct"},
+            {"inbound": ["tun-in"], "action": "sniff"},
+            {"domain": ["example.com"], "action": "route", "outbound": "Proxy"},
+        ]
+        options = sbp.PatchOptions(
+            tailscale=sbp.TailscaleSettings(enabled=True),
+            internal_dns=sbp.InternalDnsSettings(
+                enabled=True,
+                server="192.168.1.1",
+                domain_suffix=("lab.example",),
+            ),
+        )
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), options).decode("utf-8")
+        )
+        rules = patched["route"]["rules"]
+        self.assertEqual(rules[0]["outbound"], sbp.TS_TAG)
+        self.assertEqual(rules[1]["action"], "hijack-dns")
+        self.assertTrue(rules[2]["ip_is_private"])
+        self.assertEqual(rules[3]["action"], "sniff")
+        self.assertEqual(rules[4]["domain_suffix"], ["lab.example"])
+        self.assertEqual(rules[4]["outbound"], "Direct")
+
+    def test_route_insertion_after_hijack_dns_followed_by_sniff_and_before_late_resolve(self):
+        cfg = sample_upstream_config()
+        cfg["route"]["rules"] = [
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"action": "sniff"},
+            {"ip_is_private": True, "action": "route", "outbound": "Direct"},
+            {"domain": ["late.example"], "action": "resolve"},
+        ]
+        options = sbp.PatchOptions(tailscale=sbp.TailscaleSettings(enabled=True))
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), options).decode("utf-8")
+        )
+        rules = patched["route"]["rules"]
+        self.assertEqual(rules[0]["action"], "hijack-dns")
+        self.assertEqual(rules[1]["action"], "sniff")
+        self.assertEqual(rules[2]["outbound"], sbp.TS_TAG)
+        self.assertTrue(rules[3]["ip_is_private"])
+
+
+class FetchAndValidationTests(unittest.TestCase):
+    def test_fetch_retries_with_fresh_opener_and_remaining_budget(self):
+        opener = Mock()
+        response = io.BytesIO(b'{"ok": true}')
+        opener.open.side_effect = [
+            URLError(ConnectionResetError()),
+            ConnectionResetError(),
+            response,
+        ]
+        with patch("sing_box_profile.build_opener", return_value=opener) as build_opener_mock, \
+                patch("sing_box_profile.time") as clock:
+            clock.monotonic.side_effect = [0, 1, 2, 4, 6]
+            data = sbp.fetch_subscription("https://example.invalid/sub", "SFM")
+
+        self.assertEqual(data, b'{"ok": true}')
+        self.assertEqual(build_opener_mock.call_count, 3)
+        self.assertEqual(clock.sleep.call_args_list, [call(1), call(2)])
+        timeouts = [c.kwargs["timeout"] for c in opener.open.call_args_list]
+        self.assertEqual(timeouts, [30, 28, 24])
+
+    def test_fetch_does_not_retry_client_4xx(self):
+        opener = Mock()
+        opener.open.side_effect = HTTPError("https://example.invalid/", 403, "Forbidden", {}, None)
+        with patch("sing_box_profile.build_opener", return_value=opener), \
+                patch("sing_box_profile.time") as clock:
+            clock.monotonic.return_value = 0
+            with self.assertRaises(RuntimeError):
+                sbp.fetch_subscription("https://example.invalid/sub", "SFM")
+        self.assertEqual(opener.open.call_count, 1)
+        clock.sleep.assert_not_called()
+
+    def test_validator_auto_skips_when_binary_missing(self):
+        validator = sbp.SingBoxValidator()
+        with patch.object(validator, "find_binary", return_value=None):
+            self.assertFalse(validator.check_bytes(b"{}", "auto"))
+            with self.assertRaises(RuntimeError):
+                validator.check_bytes(b"{}", "always")
+
+    def test_validator_runs_check_with_closed_temp_file(self):
+        validator = sbp.SingBoxValidator()
+        version_ok = Mock(returncode=0, stdout="sing-box version 1.12.0\n", stderr="")
+        check_ok = Mock(returncode=0, stdout="", stderr="")
+        with patch.object(validator, "find_binary", return_value="sing-box"), \
+                patch("sing_box_profile.subprocess.run", side_effect=[version_ok, check_ok]) as run_mock:
+            self.assertTrue(validator.check_bytes(b'{"ok":true}', "always"))
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[1].args[0][:3], ["sing-box", "check", "-c"])
+
+
+class GeneratorAndServiceTests(unittest.TestCase):
+    def test_generator_falls_back_to_cache_when_upstream_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_file = root / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "subscription_url": "https://example.invalid/sub",
+                        "check": "never",
+                        "tailscale": {"enabled": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            logger = sbp.Logger(None)
+            gen = sbp.Generator(settings_file, sbp.CliOverrides(), root / "cache", logger)
+            upstream_bytes = json.dumps(sample_upstream_config()).encode("utf-8")
+
+            with patch("sing_box_profile.fetch_subscription", return_value=upstream_bytes):
+                first = gen.config_for_request(sbp.RequestOverrides(user_agent="SFM"))
+            self.assertIn(b'"ts-ep"', first)
+
+            with patch("sing_box_profile.fetch_subscription", side_effect=RuntimeError("down")):
+                second = gen.config_for_request(sbp.RequestOverrides(user_agent="SFM"))
+            self.assertEqual(first, second)
+
+    def test_cache_key_changes_with_query_overrides_and_auth_key(self):
+        base = sbp.PatchOptions(tailscale=sbp.TailscaleSettings(enabled=True, auth_key="k1"))
+        log_info = sbp.PatchOptions(
+            tailscale=sbp.TailscaleSettings(enabled=True, auth_key="k1"),
+            log_level="info",
+        )
+        rotated = sbp.PatchOptions(tailscale=sbp.TailscaleSettings(enabled=True, auth_key="k2"))
+        k_base = sbp.compute_cache_key("https://example.invalid/sub", "SFM", base)
+        k_log = sbp.compute_cache_key("https://example.invalid/sub", "SFM", log_info)
+        k_rot = sbp.compute_cache_key("https://example.invalid/sub", "SFM", rotated)
+        self.assertEqual(len({k_base, k_log, k_rot}), 3)
+
+    def test_parse_request_overrides(self):
+        req = sbp.parse_request_overrides("ts=1&internal=0&real_ip=true&log=info", "SFM/1.12")
+        self.assertEqual(req.user_agent, "SFM/1.12")
+        self.assertTrue(req.tailscale_enabled)
+        self.assertFalse(req.internal_dns_enabled)
+        self.assertTrue(req.real_ip_proxy_enabled)
+        self.assertEqual(req.log_level, "info")
+
+        generic = sbp.parse_request_overrides("", "curl/8.5.0")
+        self.assertEqual(generic.user_agent, sbp.DEFAULT_USER_AGENT)
+
+        with self.assertRaises(ValueError):
+            sbp.parse_request_overrides("log=verbose", "SFM")
+        with self.assertRaises(ValueError):
+            sbp.parse_request_overrides("ts=maybe", "SFM")
+
+    def test_macos_plist_and_linux_unit_builders(self):
+        plist_bytes = sbp.build_macos_plist_bytes(
+            label="com.sing-box-profile.sync",
+            python_exe=PurePosixPath("/opt/homebrew/bin/python3"),
+            serve_args=["/app/sing_box_profile.py", "serve", "--settings", "/app/settings.json"],
+            working_dir=PurePosixPath("/app"),
+            log_file=PurePosixPath("/tmp/sync.log"),
+        )
+        parsed = plistlib.loads(plist_bytes)
+        self.assertEqual(parsed["Label"], "com.sing-box-profile.sync")
+        self.assertEqual(parsed["ProgramArguments"][0], "/opt/homebrew/bin/python3")
+        self.assertTrue(parsed["KeepAlive"])
+
+        unit = sbp.build_linux_systemd_unit(
+            python_exe=PurePosixPath("/usr/bin/python3"),
+            serve_args=["/home/user/my app/sing_box_profile.py", "serve"],
+            working_dir=PurePosixPath("/home/user/my app"),
+        )
+        self.assertIn('WorkingDirectory="/home/user/my app"', unit)
+        self.assertIn('ExecStart=/usr/bin/python3 "/home/user/my app/sing_box_profile.py" serve', unit)
+
+    def test_http_server_routes_query_overrides_and_hot_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_file = root / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "subscription_url": "https://example.invalid/sub",
+                        "check": "never",
+                        "tailscale": {"enabled": True},
+                        "internal_dns": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            logger = sbp.Logger(root / "test.log")
+            gen = sbp.Generator(settings_file, sbp.CliOverrides(), root / "cache", logger)
+            server = sbp.LocalSubscriptionServer(("127.0.0.1", 0), sbp.make_handler(gen, logger))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            upstream_bytes = json.dumps(sample_upstream_config()).encode("utf-8")
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 204)
+
+                with patch("sing_box_profile.fetch_subscription", return_value=upstream_bytes) as fetch:
+                    with urlopen(
+                        Request(f"http://127.0.0.1:{port}/?log=info", headers={"User-Agent": "SFM/1.12"}),
+                        timeout=5,
+                    ) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    fetch.assert_called_once_with("https://example.invalid/sub", "SFM/1.12")
+                    self.assertEqual(data["log"]["level"], "info")
+                    self.assertEqual(data["endpoints"][0]["tag"], sbp.TS_TAG)
+
+                    with urlopen(f"http://127.0.0.1:{port}/config.json?ts=0", timeout=5) as resp:
+                        data_no_ts = json.loads(resp.read().decode("utf-8"))
+                    self.assertNotIn("endpoints", data_no_ts)
+
+                    # Hot-reload settings.json without restarting the HTTP server.
+                    settings_file.write_text(
+                        json.dumps(
+                            {
+                                "subscription_url": "https://example.invalid/sub",
+                                "check": "never",
+                                "tailscale": {"enabled": False},
+                                "internal_dns": {
+                                    "enabled": True,
+                                    "server": "192.168.1.1",
+                                    "domain_suffix": ["lab.example"],
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with urlopen(f"http://127.0.0.1:{port}/config.json", timeout=5) as resp:
+                        data_reloaded = json.loads(resp.read().decode("utf-8"))
+                    self.assertNotIn("endpoints", data_reloaded)
+                    dns_tags = {s["tag"] for s in data_reloaded["dns"]["servers"]}
+                    self.assertIn(sbp.INTERNAL_DNS_TAG, dns_tags)
+
+                with self.assertRaises(HTTPError) as ctx_bad:
+                    urlopen(f"http://127.0.0.1:{port}/?log=invalid", timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+                with self.assertRaises(HTTPError) as ctx_404:
+                    urlopen(f"http://127.0.0.1:{port}/unknown", timeout=5)
+                self.assertEqual(ctx_404.exception.code, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
