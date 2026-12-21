@@ -165,6 +165,43 @@ class SettingsTests(unittest.TestCase):
 
 
 class PatchTests(unittest.TestCase):
+    def test_android_system_routing(self):
+        cfg = sample_upstream_config()
+        reject = {"network": "udp", "port": 443, "action": "reject"}
+        cfg["route"]["rules"] = [
+            {"port": 53, "action": "hijack-dns"},
+            {"ip_is_private": True, "outbound": "Direct"},
+            reject, {"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"},
+            {"domain": ["www.google.com"], "outbound": "Proxy"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({
+                "android_direct": {"packages": ["android", "com.oplus.battery", "android"],
+                                   "except_domains": ["www.google.com"]},
+                "profiles": {"main": {"url": "https://example.invalid/sub"}},
+            }))
+            settings = sbp.load_settings(path)
+            _, _, opts, _, _ = sbp.build_effective_request(
+                settings, sbp.CliOverrides(), sbp.RequestOverrides(profile_name="main", user_agent="SFA")
+            )
+        raw = json.dumps(cfg).encode()
+        self.assertEqual(json.loads(sbp.enhance_config_bytes(raw, sbp.PatchOptions())), cfg)
+        result = sbp.enhance_config_bytes(raw, opts)
+        self.assertEqual(sbp.enhance_config_bytes(result, opts), result)
+        rules = json.loads(result)["route"]["rules"]
+        self.assertEqual(rules[:2], cfg["route"]["rules"][:2])
+        self.assertEqual(rules[2], {"network": "udp", "package_name": ["android", "com.oplus.battery"],
+                                    "action": "route", "outbound": "Direct"})
+        self.assertEqual(rules[3:6], cfg["route"]["rules"][2:5])
+        self.assertEqual(rules[6]["mode"], "and")
+        self.assertEqual(rules[6]["rules"], [{"package_name": ["android", "com.oplus.battery"]},
+                                              {"network": "tcp"}, {"domain": ["www.google.com"], "invert": True}])
+        self.assertEqual(rules[6]["outbound"], "Direct")
+        self.assertEqual(rules[7], cfg["route"]["rules"][-1])
+        self.assertNotEqual(sbp.compute_cache_key("url", "SFA", opts),
+                            sbp.compute_cache_key("url", "SFA", sbp.PatchOptions()))
+
     def test_combined_tailscale_internal_and_real_ip_patch(self):
         raw = json.dumps(sample_upstream_config(ipv6_tun=True, plain_direct=True)).encode("utf-8")
         options = sbp.PatchOptions(

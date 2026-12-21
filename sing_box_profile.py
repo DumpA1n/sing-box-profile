@@ -101,6 +101,12 @@ class ProfileConfig:
 
 
 @dataclass(frozen=True)
+class AndroidDirectSettings:
+    packages: tuple[str, ...] = ()
+    except_domains: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class AppSettings:
     base_dir: Path = SCRIPT_DIR
     default_profile: str | None = None
@@ -113,6 +119,7 @@ class AppSettings:
     internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
     real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
+    android_direct: AndroidDirectSettings = field(default_factory=AndroidDirectSettings)
 
 
 class ProfileNotFoundError(LookupError):
@@ -125,6 +132,7 @@ class PatchOptions:
     internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
     real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
     log_level: str | None = None
+    android_direct: AndroidDirectSettings = field(default_factory=AndroidDirectSettings)
 
 
 def is_android() -> bool:
@@ -231,13 +239,13 @@ def _resolve_relative_path(raw: Any, base_dir: Path) -> Path | None:
     return path if path.is_absolute() else (base_dir / path).resolve()
 
 
-def _parse_domain_suffixes(raw: Any, field_name: str) -> tuple[str, ...]:
+def _parse_string_list(raw: Any, field_name: str) -> tuple[str, ...]:
     if raw is None:
         return ()
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, list):
-        raise ValueError(f"{field_name} must be a list of domain suffixes")
+        raise ValueError(f"{field_name} must be a list of strings")
     result: list[str] = []
     for item in raw:
         if not isinstance(item, str) or not item.strip():
@@ -304,7 +312,7 @@ def _parse_internal_dns_settings(
     enabled = _parse_bool(raw.get("enabled"), defaults.enabled, f"{prefix}.enabled")
     server = _parse_string(raw.get("server"), defaults.server, f"{prefix}.server")
     suffixes = (
-        _parse_domain_suffixes(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
+        _parse_string_list(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
         if "domain_suffix" in raw
         else defaults.domain_suffix
     )
@@ -324,7 +332,7 @@ def _parse_real_ip_proxy_settings(
         raise ValueError(f"{prefix} must be a JSON object")
     enabled = _parse_bool(raw.get("enabled"), defaults.enabled, f"{prefix}.enabled")
     suffixes = (
-        _parse_domain_suffixes(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
+        _parse_string_list(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
         if "domain_suffix" in raw
         else defaults.domain_suffix
     )
@@ -471,6 +479,13 @@ def load_settings(path: Path | None) -> AppSettings:
         real_ip_proxy,
     )
     default_profile = _resolve_default_profile_name(data.get("default_profile"), profiles)
+    android = require_object(data, "android_direct")
+    android_direct = AndroidDirectSettings(
+        packages=_parse_string_list(android.get("packages"), "android_direct.packages"),
+        except_domains=_parse_string_list(android.get("except_domains"), "android_direct.except_domains"),
+    )
+    if android_direct.except_domains and not android_direct.packages:
+        raise ValueError("android_direct.except_domains requires android_direct.packages")
 
     return AppSettings(
         base_dir=base_dir,
@@ -484,6 +499,7 @@ def load_settings(path: Path | None) -> AppSettings:
         internal_dns=internal_dns,
         real_ip_proxy=real_ip_proxy,
         profiles=profiles,
+        android_direct=android_direct,
     )
 
 
@@ -647,6 +663,35 @@ def _tun_has_ipv6(tuns: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _apply_android_direct(config: dict[str, Any], settings: AndroidDirectSettings) -> None:
+    if not settings.packages:
+        return
+    direct = find_direct_tag(require_array(config, "outbounds"))
+    rules = require_array(require_object(config, "route"), "rules")
+    packages = list(settings.packages)
+    # System UDP must precede upstream QUIC rejection. Keep DNS and overlay routes first.
+    udp = {"package_name": packages, "network": "udp", "action": "route", "outbound": direct}
+    tcp: dict[str, Any] = {
+        "type": "logical", "mode": "and",
+        "rules": [{"package_name": packages}, {"network": "tcp"}],
+        "action": "route", "outbound": direct,
+    }
+    if settings.except_domains:
+        tcp["rules"].append({"domain": list(settings.except_domains), "invert": True})
+    rules[:] = [r for r in rules if r != udp and r != tcp]
+    first_policy = next(
+        (i for i, r in enumerate(rules) if r.get("action") not in {"sniff", "hijack-dns", "resolve"}
+         and r.get("outbound") != TS_TAG and not r.get("ip_is_private")),
+        len(rules),
+    )
+    rules.insert(first_policy, udp)
+    # TCP hostname exceptions require FakeIP metadata or a completed sniff action.
+    tcp_index = max(first_policy + 1, _internal_route_insertion_index(rules))
+    while tcp_index < len(rules) and rules[tcp_index].get("action") == "hijack-dns":
+        tcp_index += 1
+    rules.insert(tcp_index, tcp)
+
+
 def enhance_config_bytes(raw: bytes, options: PatchOptions) -> bytes:
     log_level = validate_log_level(options.log_level)
     internal_active = options.internal_dns.enabled and bool(options.internal_dns.domain_suffix)
@@ -804,6 +849,7 @@ def enhance_config_bytes(raw: bytes, options: PatchOptions) -> bytes:
             )
         route["rules"] = route_rules
 
+    _apply_android_direct(config, options.android_direct)
     rendered = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     return rendered.encode("utf-8")
 
@@ -1224,6 +1270,7 @@ def build_effective_request(
         internal_dns=internal_dns,
         real_ip_proxy=real_ip_proxy,
         log_level=log_level,
+        android_direct=settings.android_direct,
     )
 
     check_mode = validate_check_mode(cli.check or profile.check)
@@ -1253,6 +1300,11 @@ def compute_cache_key(url: str, user_agent: str, options: PatchOptions) -> str:
             "domain_suffix": list(options.real_ip_proxy.domain_suffix),
         },
     }
+    if options.android_direct.packages:
+        payload["android_direct"] = {
+            "packages": options.android_direct.packages,
+            "except_domains": options.android_direct.except_domains,
+        }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
