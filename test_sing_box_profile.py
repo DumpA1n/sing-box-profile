@@ -543,16 +543,47 @@ class GeneratorAndServiceTests(unittest.TestCase):
         root_script = sbp.build_android_service_script(
             backend="root",
             python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
+            serve_args=[
+                "/data/adb/sing-box-profile/sing_box_profile.py",
+                "serve",
+                "--settings",
+                "/data/adb/sing-box-profile/settings.json",
+                "--listen",
+                "127.0.0.1",
+                "--log-file",
+                "/data/adb/sing-box-profile-sync/sync.log",
+            ],
+            working_dir=PurePosixPath("/data/adb/sing-box-profile"),
+            pid_file=PurePosixPath("/data/adb/sing-box-profile-sync/sing-box-profile-sync.pid"),
+        )
+        self.assertTrue(root_script.startswith("#!/system/bin/sh\n(\n"))
+        self.assertTrue(root_script.endswith(") </dev/null >/dev/null 2>&1 &\n"))
+        self.assertIn("getprop sys.boot_completed", root_script)
+        self.assertIn("[ ! -x /data/data/com.termux/files/usr/bin/python3 ]", root_script)
+        self.assertIn("[ ! -d /data/adb/sing-box-profile ]", root_script)
+        self.assertIn("[ ! -r /data/adb/sing-box-profile/sing_box_profile.py ]", root_script)
+        self.assertIn("[ ! -r /data/adb/sing-box-profile/settings.json ]", root_script)
+        self.assertNotIn("-lt 120", root_script)
+        self.assertIn("chmod 700 /data/adb/sing-box-profile-sync", root_script)
+        self.assertIn(
+            "/data/data/com.termux/files/usr/bin/python3 /data/adb/sing-box-profile/sing_box_profile.py serve "
+            "--settings /data/adb/sing-box-profile/settings.json --listen 127.0.0.1 "
+            "--log-file /data/adb/sing-box-profile-sync/sync.log "
+            "</dev/null >>/data/adb/sing-box-profile-sync/sync.log 2>&1 &",
+            root_script,
+        )
+
+        root_no_log = sbp.build_android_service_script(
+            backend="root",
+            python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
             serve_args=["/data/adb/sing-box-profile/sing_box_profile.py", "serve", "--listen", "127.0.0.1"],
             working_dir=PurePosixPath("/data/adb/sing-box-profile"),
             pid_file=PurePosixPath("/data/adb/sing-box-profile-sync/sing-box-profile-sync.pid"),
         )
-        self.assertTrue(root_script.startswith("#!/system/bin/sh\n"))
-        self.assertIn("getprop sys.boot_completed", root_script)
-        self.assertIn("chmod 700 /data/adb/sing-box-profile-sync", root_script)
         self.assertIn(
-            "/data/data/com.termux/files/usr/bin/python3 /data/adb/sing-box-profile/sing_box_profile.py serve --listen 127.0.0.1 </dev/null >/dev/null 2>&1 &",
-            root_script,
+            "/data/data/com.termux/files/usr/bin/python3 /data/adb/sing-box-profile/sing_box_profile.py serve "
+            "--listen 127.0.0.1 </dev/null >/dev/null 2>&1 &",
+            root_no_log,
         )
 
         termux_script = sbp.build_android_service_script(

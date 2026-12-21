@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import shlex
@@ -2027,6 +2027,15 @@ def _android_service_backend() -> tuple[str, Path]:
     )
 
 
+def _extract_serve_arg_value(serve_args: list[str], flag: str) -> str | None:
+    for index, part in enumerate(serve_args):
+        if part == flag and index + 1 < len(serve_args):
+            return serve_args[index + 1]
+        if part.startswith(f"{flag}="):
+            return part.split("=", 1)[1]
+    return None
+
+
 def build_android_service_script(
     backend: str,
     python_exe: Path,
@@ -2039,43 +2048,72 @@ def build_android_service_script(
     quoted_dir = shlex.quote(str(working_dir))
     quoted_pid = shlex.quote(str(pid_file))
     quoted_pid_dir = shlex.quote(str(pid_file.parent))
+    log_file = _extract_serve_arg_value(serve_args, "--log-file")
+    log_dir = str(PurePosixPath(log_file).parent) if log_file else None
+    output_redirect = f">>{shlex.quote(log_file)} 2>&1" if log_file else ">/dev/null 2>&1"
 
-    lines = [shebang]
+    def launch_lines(indent: str = "") -> list[str]:
+        body: list[str] = [f"{indent}mkdir -p {quoted_pid_dir}"]
+        if backend == "root":
+            body.append(f"{indent}chmod 700 {quoted_pid_dir} 2>/dev/null || true")
+        if log_dir and log_dir != str(pid_file.parent):
+            body.append(f"{indent}mkdir -p {shlex.quote(log_dir)}")
+        body.extend(
+            [
+                f"{indent}if [ -f {quoted_pid} ]; then",
+                f"{indent}    old_pid=$(cat {quoted_pid} 2>/dev/null)",
+                f'{indent}    if [ -n "$old_pid" ] && grep -qa sing_box_profile.py "/proc/$old_pid/cmdline" 2>/dev/null; then',
+                f'{indent}        kill "$old_pid" 2>/dev/null || true',
+                f"{indent}        sleep 1",
+                f"{indent}    fi",
+                f"{indent}fi",
+                f"{indent}cd {quoted_dir} || exit 1",
+                f"{indent}{quoted_cmd} </dev/null {output_redirect} &",
+                f"{indent}echo $! > {quoted_pid}",
+            ]
+        )
+        return body
+
     if backend == "root":
-        lines.extend(
-            [
-                "i=0",
-                'while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 120 ]; do',
-                "    sleep 1",
-                "    i=$((i + 1))",
-                "done",
-                f"mkdir -p {quoted_pid_dir}",
-                f"chmod 700 {quoted_pid_dir} 2>/dev/null || true",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock",
-                f"mkdir -p {quoted_pid_dir}",
-            ]
-        )
-
-    lines.extend(
-        [
-            f"if [ -f {quoted_pid} ]; then",
-            f"    old_pid=$(cat {quoted_pid} 2>/dev/null)",
-            '    if [ -n "$old_pid" ] && grep -qa sing_box_profile.py "/proc/$old_pid/cmdline" 2>/dev/null; then',
-            '        kill "$old_pid" 2>/dev/null || true',
-            "        sleep 1",
-            "    fi",
-            "fi",
-            f"cd {quoted_dir} || exit 1",
-            f"{quoted_cmd} </dev/null >/dev/null 2>&1 &",
-            f"echo $! > {quoted_pid}",
-            "",
+        # Wait in a background subshell until both boot completes and required paths
+        # (such as Termux Python in CE storage after first unlock) become accessible.
+        wait_checks = [
+            '[ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]',
+            f"[ ! -x {shlex.quote(str(python_exe))} ]",
+            f"[ ! -d {quoted_dir} ]",
         ]
-    )
+        readable_paths: list[str] = []
+        if serve_args and not serve_args[0].startswith("-"):
+            readable_paths.append(serve_args[0])
+        for flag in ("--settings", "--source-file"):
+            value = _extract_serve_arg_value(serve_args, flag)
+            if value:
+                readable_paths.append(value)
+        for path in dict.fromkeys(readable_paths):
+            wait_checks.append(f"[ ! -r {shlex.quote(path)} ]")
+
+        lines = [shebang, "("]
+        for idx, check in enumerate(wait_checks):
+            prefix = "    while " if idx == 0 else "        || "
+            suffix = "; do" if idx == len(wait_checks) - 1 else " \\"
+            lines.append(f"{prefix}{check}{suffix}")
+        lines.extend(
+            [
+                "        sleep 2",
+                "    done",
+                *launch_lines("    "),
+                ") </dev/null >/dev/null 2>&1 &",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    lines = [
+        shebang,
+        "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock",
+        *launch_lines(),
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -2142,7 +2180,9 @@ def _install_android_service(
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
     pid_file = cache_dir / f"{service_name}.pid"
-    python_exe = Path(sys.executable).resolve()
+    # Keep the un-dereferenced executable path (e.g. Termux's python3 symlink) so
+    # minor Python upgrades do not break the generated boot script.
+    python_exe = Path(os.path.abspath(sys.executable))
     script_bytes = build_android_service_script(
         backend=backend,
         python_exe=python_exe,
