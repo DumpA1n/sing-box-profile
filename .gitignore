@@ -1,5 +1,6 @@
 settings.json
 subscription-url.txt
+*.url
 auth-key.txt
 generated.json
 *.log

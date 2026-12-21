@@ -68,7 +68,32 @@
 }
 ```
 
-也可直接将订阅地址写入 `subscription_url` 字段，代替单独的 `subscription-url.txt`。修改 `settings.json` 中除 `listen` 和 `port` 之外的字段后，无需重启服务，下次客户端刷新订阅即生效。
+### 多条订阅并存（按路径切换）
+
+在 `settings.json` 中添加 `profiles` 字段后，同一服务按路径分发多条订阅，未单独覆盖的字段继承顶层默认配置：
+
+```json
+{
+  "subscription_url_file": "subscription-url.txt",
+  "tailscale": {
+    "enabled": true
+  },
+  "real_ip_proxy": {
+    "enabled": true,
+    "domain_suffix": ["awswaf.com"]
+  },
+  "profiles": {
+    "backup": {
+      "subscription_url_file": "backup.url",
+      "user_agent": "sing-box/1.14.0"
+    }
+  }
+}
+```
+
+客户端可同时添加主订阅 `http://127.0.0.1:18080/` 和备用订阅 `http://127.0.0.1:18080/backup`（或 `/backup.json`），直接在客户端列表内切换，且共用同一 Tailscale 节点身份。
+
+也可直接将订阅地址写入 `subscription_url` 字段，代替单独的 `subscription-url.txt`。修改 `settings.json` 中除 `listen` 和 `port` 之外的字段（包括增删 `profiles`）后，无需重启服务，下次客户端刷新订阅即生效。
 
 ## 安装与自启
 
@@ -105,7 +130,7 @@
 
 ## HTTP 接口与常用命令
 
-- **订阅地址**：`GET /` 与 `GET /config.json` 等价；自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`（可通过 `settings.json` 的 `user_agent` 强制覆盖）。
+- **订阅地址**：`GET /` 与 `GET /config.json` 指向顶层主订阅；`GET /<name>` 与 `GET /<name>.json` 指向 `settings.json` 中 `profiles.<name>` 对应的订阅。自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`（可通过顶层或单个 profile 的 `user_agent` 强制覆盖）。
 - **查询参数覆盖**：支持 `?log=<level>`、`?ts=0|1`、`?internal=0|1`、`?real_ip=0|1`，仅作用于当前请求，优先级高于 `settings.json`。
 - **健康检查**：`GET /health` 返回 HTTP `204`。
 - **拉取、校验与缓存**：上游拉取在 30 秒总超时内按 1/2/4 秒退避重试，每次重试重新读取系统代理。`check` 默认值为 `auto`，发现 `sing-box` CLI 时（包括 macOS Homebrew 路径）在写缓存前执行 `sing-box check`，未安装 CLI 时自动跳过；设为 `always` 可强制校验。请求最多等待 10 秒获取最新配置，超时或上游失败时返回上次校验通过的本地缓存。

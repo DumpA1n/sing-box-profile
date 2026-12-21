@@ -94,6 +94,55 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sbp.load_settings(settings_file)
 
+    def test_named_profiles_inherit_and_override_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_file = root / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "subscription_url": "https://main.invalid/sub",
+                        "tailscale": {"enabled": True, "state_directory": "ts-state"},
+                        "real_ip_proxy": {"enabled": True, "domain_suffix": ["awswaf.com"]},
+                        "profiles": {
+                            "backup": {
+                                "subscription_url_file": "backup.url",
+                                "user_agent": "sing-box/1.14.0",
+                                "tailscale": {"enabled": False},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            settings = sbp.load_settings(settings_file)
+            self.assertIn("backup", settings.profiles)
+            backup = settings.profiles["backup"]
+            self.assertEqual(backup.subscription_url_file, (root / "backup.url").resolve())
+            self.assertEqual(backup.user_agent, "sing-box/1.14.0")
+            self.assertFalse(backup.tailscale.enabled)
+            self.assertEqual(backup.tailscale.state_directory, "ts-state")
+            self.assertTrue(backup.real_ip_proxy.enabled)
+            self.assertEqual(backup.real_ip_proxy.domain_suffix, ("awswaf.com",))
+
+    def test_invalid_or_reserved_profile_names_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_name in ("health", "config", "bad/name", "../escape"):
+                settings_file = Path(tmp) / "settings.json"
+                settings_file.write_text(
+                    json.dumps(
+                        {
+                            "profiles": {
+                                bad_name: {"subscription_url": "https://example.invalid/sub"}
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaises(ValueError):
+                        sbp.load_settings(settings_file)
+
 
 class PatchTests(unittest.TestCase):
     def test_combined_tailscale_internal_and_real_ip_patch(self):
@@ -456,6 +505,36 @@ class GeneratorAndServiceTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ctx_404:
                     urlopen(f"http://127.0.0.1:{port}/unknown", timeout=5)
                 self.assertEqual(ctx_404.exception.code, 404)
+
+                # Hot-add a named profile and serve it via /backup and /backup.json.
+                backup_file = root / "backup.url"
+                backup_file.write_text("https://backup.invalid/sub\n", encoding="utf-8")
+                settings_file.write_text(
+                    json.dumps(
+                        {
+                            "subscription_url": "https://example.invalid/sub",
+                            "check": "never",
+                            "tailscale": {"enabled": True},
+                            "profiles": {
+                                "backup": {
+                                    "subscription_url_file": "backup.url",
+                                    "user_agent": "sing-box/1.14.0",
+                                    "tailscale": {"enabled": False},
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch("sing_box_profile.fetch_subscription", return_value=upstream_bytes) as fetch:
+                    with urlopen(f"http://127.0.0.1:{port}/backup", timeout=5) as resp:
+                        backup_data = json.loads(resp.read().decode("utf-8"))
+                    fetch.assert_called_once_with("https://backup.invalid/sub", "sing-box/1.14.0")
+                    self.assertNotIn("endpoints", backup_data)
+
+                    with urlopen(f"http://127.0.0.1:{port}/backup.json?ts=1", timeout=5) as resp:
+                        backup_ts_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(backup_ts_data["endpoints"][0]["tag"], sbp.TS_TAG)
             finally:
                 server.shutdown()
                 server.server_close()

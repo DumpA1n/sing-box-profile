@@ -48,6 +48,8 @@ INTERNAL_DNS_TAG = "LOCAL-INTERNAL-DNS"
 DIRECT_DNS_TYPES = frozenset({"udp", "tcp", "tls", "https", "quic", "h3", "local", "dhcp"})
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error", "fatal", "panic"})
 VALID_CHECK_MODES = ("auto", "always", "never")
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+RESERVED_PROFILE_NAMES = frozenset({"health", "config"})
 MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
 
 # GUI clients abandon slow profile updates, so HTTP requests wait up to
@@ -82,6 +84,17 @@ class RealIpProxySettings:
 
 
 @dataclass(frozen=True)
+class ProfileConfig:
+    subscription_url: str = ""
+    subscription_url_file: Path | None = None
+    user_agent: str = ""
+    check: str = DEFAULT_CHECK_MODE
+    tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
+    internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
+    real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
+
+
+@dataclass(frozen=True)
 class AppSettings:
     base_dir: Path = SCRIPT_DIR
     subscription_url: str = ""
@@ -94,6 +107,11 @@ class AppSettings:
     tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
     internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
     real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
+    profiles: dict[str, ProfileConfig] = field(default_factory=dict)
+
+
+class ProfileNotFoundError(LookupError):
+    """Raised when a requested named profile is not defined in settings."""
 
 
 @dataclass(frozen=True)
@@ -226,6 +244,143 @@ def _parse_string(raw: Any, default: str, field_name: str) -> str:
     return raw.strip()
 
 
+def _parse_tailscale_settings(
+    raw: Any,
+    base_dir: Path,
+    defaults: TailscaleSettings,
+    prefix: str = "tailscale",
+) -> TailscaleSettings:
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    auth_key_file = (
+        _resolve_relative_path(raw.get("auth_key_file"), base_dir)
+        if "auth_key_file" in raw
+        else defaults.auth_key_file
+    )
+    state_dir = _parse_string(
+        raw.get("state_directory"),
+        defaults.state_directory,
+        f"{prefix}.state_directory",
+    )
+    if not state_dir:
+        raise ValueError(f"{prefix}.state_directory must not be empty")
+    return TailscaleSettings(
+        enabled=_parse_bool(raw.get("enabled"), defaults.enabled, f"{prefix}.enabled"),
+        state_directory=state_dir,
+        auth_key=_parse_string(raw.get("auth_key"), defaults.auth_key, f"{prefix}.auth_key"),
+        auth_key_file=auth_key_file,
+    )
+
+
+def _parse_internal_dns_settings(
+    raw: Any,
+    defaults: InternalDnsSettings,
+    prefix: str = "internal_dns",
+) -> InternalDnsSettings:
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    enabled = _parse_bool(raw.get("enabled"), defaults.enabled, f"{prefix}.enabled")
+    server = _parse_string(raw.get("server"), defaults.server, f"{prefix}.server")
+    suffixes = (
+        _parse_domain_suffixes(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
+        if "domain_suffix" in raw
+        else defaults.domain_suffix
+    )
+    if enabled and suffixes:
+        validate_ip(server, f"{prefix}.server")
+    return InternalDnsSettings(enabled=enabled, server=server, domain_suffix=suffixes)
+
+
+def _parse_real_ip_proxy_settings(
+    raw: Any,
+    defaults: RealIpProxySettings,
+    prefix: str = "real_ip_proxy",
+) -> RealIpProxySettings:
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    enabled = _parse_bool(raw.get("enabled"), defaults.enabled, f"{prefix}.enabled")
+    suffixes = (
+        _parse_domain_suffixes(raw.get("domain_suffix"), f"{prefix}.domain_suffix")
+        if "domain_suffix" in raw
+        else defaults.domain_suffix
+    )
+    return RealIpProxySettings(enabled=enabled, domain_suffix=suffixes)
+
+
+def _parse_profiles(
+    raw: Any,
+    base_dir: Path,
+    default_user_agent: str,
+    default_check: str,
+    default_tailscale: TailscaleSettings,
+    default_internal_dns: InternalDnsSettings,
+    default_real_ip_proxy: RealIpProxySettings,
+) -> dict[str, ProfileConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("profiles must be a JSON object")
+
+    profiles: dict[str, ProfileConfig] = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not PROFILE_NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"invalid profile name '{name}': use 1-64 letters, digits, '-' or '_'"
+            )
+        if name.lower() in RESERVED_PROFILE_NAMES:
+            raise ValueError(f"profile name '{name}' is reserved")
+        if not isinstance(entry, dict):
+            raise ValueError(f"profiles.{name} must be a JSON object")
+
+        prefix = f"profiles.{name}"
+        sub_url = _parse_string(entry.get("subscription_url"), "", f"{prefix}.subscription_url")
+        sub_file = (
+            _resolve_relative_path(entry.get("subscription_url_file"), base_dir)
+            if "subscription_url_file" in entry
+            else None
+        )
+        if not sub_url and sub_file is None:
+            raise ValueError(
+                f"{prefix} must specify subscription_url or subscription_url_file"
+            )
+        ua = _parse_string(entry.get("user_agent"), default_user_agent, f"{prefix}.user_agent")
+        check_mode = validate_check_mode(
+            _parse_string(entry.get("check"), default_check, f"{prefix}.check")
+        )
+        ts = _parse_tailscale_settings(
+            entry.get("tailscale"),
+            base_dir,
+            default_tailscale,
+            f"{prefix}.tailscale",
+        )
+        internal = _parse_internal_dns_settings(
+            entry.get("internal_dns"),
+            default_internal_dns,
+            f"{prefix}.internal_dns",
+        )
+        real_ip = _parse_real_ip_proxy_settings(
+            entry.get("real_ip_proxy"),
+            default_real_ip_proxy,
+            f"{prefix}.real_ip_proxy",
+        )
+        profiles[name] = ProfileConfig(
+            subscription_url=sub_url,
+            subscription_url_file=sub_file,
+            user_agent=ua,
+            check=check_mode,
+            tailscale=ts,
+            internal_dns=internal,
+            real_ip_proxy=real_ip,
+        )
+    return profiles
+
+
 def load_settings(path: Path | None) -> AppSettings:
     if path is None:
         return AppSettings(
@@ -252,6 +407,9 @@ def load_settings(path: Path | None) -> AppSettings:
     subscription_url = _parse_string(data.get("subscription_url"), "", "subscription_url")
     if "subscription_url_file" in data:
         subscription_url_file = _resolve_relative_path(data.get("subscription_url_file"), base_dir)
+    elif "profiles" in data and not subscription_url:
+        default_file = (base_dir / DEFAULT_SUBSCRIPTION_URL_FILE).resolve()
+        subscription_url_file = default_file if default_file.is_file() else None
     else:
         subscription_url_file = (base_dir / DEFAULT_SUBSCRIPTION_URL_FILE).resolve()
 
@@ -268,58 +426,27 @@ def load_settings(path: Path | None) -> AppSettings:
     check_mode = validate_check_mode(_parse_string(data.get("check"), DEFAULT_CHECK_MODE, "check"))
     sing_box_bin = _parse_string(data.get("sing_box_bin"), "", "sing_box_bin")
 
-    ts_raw = data.get("tailscale") or {}
-    if not isinstance(ts_raw, dict):
-        raise ValueError("tailscale must be a JSON object")
-    ts_auth_key_file = (
-        _resolve_relative_path(ts_raw.get("auth_key_file"), base_dir)
-        if "auth_key_file" in ts_raw
-        else (base_dir / DEFAULT_TS_AUTH_KEY_FILE).resolve()
+    tailscale = _parse_tailscale_settings(
+        data.get("tailscale"),
+        base_dir,
+        TailscaleSettings(auth_key_file=(base_dir / DEFAULT_TS_AUTH_KEY_FILE).resolve()),
     )
-    ts_state_dir = _parse_string(
-        ts_raw.get("state_directory"),
-        DEFAULT_TS_STATE_DIR,
-        "tailscale.state_directory",
+    internal_dns = _parse_internal_dns_settings(
+        data.get("internal_dns"),
+        InternalDnsSettings(),
     )
-    if not ts_state_dir:
-        raise ValueError("tailscale.state_directory must not be empty")
-    tailscale = TailscaleSettings(
-        enabled=_parse_bool(ts_raw.get("enabled"), False, "tailscale.enabled"),
-        state_directory=ts_state_dir,
-        auth_key=_parse_string(ts_raw.get("auth_key"), "", "tailscale.auth_key"),
-        auth_key_file=ts_auth_key_file,
+    real_ip_proxy = _parse_real_ip_proxy_settings(
+        data.get("real_ip_proxy"),
+        RealIpProxySettings(),
     )
-
-    internal_raw = data.get("internal_dns") or {}
-    if not isinstance(internal_raw, dict):
-        raise ValueError("internal_dns must be a JSON object")
-    internal_enabled = _parse_bool(internal_raw.get("enabled"), False, "internal_dns.enabled")
-    internal_server = _parse_string(
-        internal_raw.get("server"),
-        DEFAULT_INTERNAL_DNS_SERVER,
-        "internal_dns.server",
-    )
-    internal_suffixes = _parse_domain_suffixes(
-        internal_raw.get("domain_suffix"),
-        "internal_dns.domain_suffix",
-    )
-    if internal_enabled and internal_suffixes:
-        validate_ip(internal_server, "internal_dns.server")
-    internal_dns = InternalDnsSettings(
-        enabled=internal_enabled,
-        server=internal_server,
-        domain_suffix=internal_suffixes,
-    )
-
-    real_ip_raw = data.get("real_ip_proxy") or {}
-    if not isinstance(real_ip_raw, dict):
-        raise ValueError("real_ip_proxy must be a JSON object")
-    real_ip_proxy = RealIpProxySettings(
-        enabled=_parse_bool(real_ip_raw.get("enabled"), False, "real_ip_proxy.enabled"),
-        domain_suffix=_parse_domain_suffixes(
-            real_ip_raw.get("domain_suffix"),
-            "real_ip_proxy.domain_suffix",
-        ),
+    profiles = _parse_profiles(
+        data.get("profiles"),
+        base_dir,
+        user_agent,
+        check_mode,
+        tailscale,
+        internal_dns,
+        real_ip_proxy,
     )
 
     return AppSettings(
@@ -334,6 +461,7 @@ def load_settings(path: Path | None) -> AppSettings:
         tailscale=tailscale,
         internal_dns=internal_dns,
         real_ip_proxy=real_ip_proxy,
+        profiles=profiles,
     )
 
 
@@ -696,8 +824,25 @@ def normalize_subscription_url(raw: str) -> str:
     return value
 
 
+def resolve_profile(settings: AppSettings, profile_name: str | None) -> ProfileConfig:
+    if profile_name is None:
+        return ProfileConfig(
+            subscription_url=settings.subscription_url,
+            subscription_url_file=settings.subscription_url_file,
+            user_agent=settings.user_agent,
+            check=settings.check,
+            tailscale=settings.tailscale,
+            internal_dns=settings.internal_dns,
+            real_ip_proxy=settings.real_ip_proxy,
+        )
+    profile = settings.profiles.get(profile_name)
+    if profile is None:
+        raise ProfileNotFoundError(f"unknown profile: {profile_name}")
+    return profile
+
+
 def resolve_subscription_url(
-    settings: AppSettings,
+    profile: ProfileConfig,
     explicit_url: str | None = None,
     explicit_file: Path | None = None,
 ) -> str:
@@ -709,16 +854,43 @@ def resolve_subscription_url(
         return normalize_subscription_url(raw)
     if explicit_url:
         return normalize_subscription_url(explicit_url)
-    if settings.subscription_url:
-        return normalize_subscription_url(settings.subscription_url)
-    if settings.subscription_url_file is not None:
+    if profile.subscription_url:
+        return normalize_subscription_url(profile.subscription_url)
+    if profile.subscription_url_file is not None:
         try:
-            raw = settings.subscription_url_file.read_text(encoding="utf-8-sig")
+            raw = profile.subscription_url_file.read_text(encoding="utf-8-sig")
         except OSError as error:
             raise RuntimeError(
-                f"cannot read subscription URL file {settings.subscription_url_file}: {error}"
+                f"cannot read subscription URL file {profile.subscription_url_file}: {error}"
             ) from error
         return normalize_subscription_url(raw)
+    raise RuntimeError("no subscription URL configured in settings or command-line arguments")
+
+
+def validate_has_subscription_source(
+    settings: AppSettings,
+    explicit_url: str | None = None,
+    explicit_file: Path | None = None,
+) -> None:
+    if explicit_url or explicit_file is not None:
+        resolve_subscription_url(resolve_profile(settings, None), explicit_url, explicit_file)
+        return
+    errors: list[str] = []
+    default_profile = resolve_profile(settings, None)
+    if default_profile.subscription_url or default_profile.subscription_url_file is not None:
+        try:
+            resolve_subscription_url(default_profile)
+            return
+        except (RuntimeError, ValueError) as error:
+            errors.append(f"default: {error}")
+    for name, profile in settings.profiles.items():
+        try:
+            resolve_subscription_url(profile)
+            return
+        except (RuntimeError, ValueError) as error:
+            errors.append(f"profiles.{name}: {error}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
     raise RuntimeError("no subscription URL configured in settings or command-line arguments")
 
 
@@ -879,6 +1051,7 @@ class CliOverrides:
 
 @dataclass(frozen=True)
 class RequestOverrides:
+    profile_name: str | None = None
     user_agent: str = DEFAULT_USER_AGENT
     tailscale_enabled: bool | None = None
     internal_dns_enabled: bool | None = None
@@ -891,43 +1064,44 @@ def build_effective_request(
     cli: CliOverrides,
     req: RequestOverrides,
 ) -> tuple[str, str, PatchOptions, str, str | None]:
-    url = resolve_subscription_url(settings, cli.source_url, cli.source_file)
-    user_agent = cli.user_agent or settings.user_agent or req.user_agent or DEFAULT_USER_AGENT
+    profile = resolve_profile(settings, req.profile_name)
+    url = resolve_subscription_url(profile, cli.source_url, cli.source_file)
+    user_agent = cli.user_agent or profile.user_agent or req.user_agent or DEFAULT_USER_AGENT
 
-    ts_enabled = settings.tailscale.enabled
+    ts_enabled = profile.tailscale.enabled
     if cli.tailscale_enabled is not None:
         ts_enabled = cli.tailscale_enabled
     if req.tailscale_enabled is not None:
         ts_enabled = req.tailscale_enabled
 
-    ts_state_dir = cli.tailscale_state_dir or settings.tailscale.state_directory
+    ts_state_dir = cli.tailscale_state_dir or profile.tailscale.state_directory
     tailscale = TailscaleSettings(
         enabled=ts_enabled,
         state_directory=ts_state_dir,
-        auth_key=settings.tailscale.auth_key,
-        auth_key_file=settings.tailscale.auth_key_file,
+        auth_key=profile.tailscale.auth_key,
+        auth_key_file=profile.tailscale.auth_key_file,
     )
 
-    internal_enabled = settings.internal_dns.enabled
+    internal_enabled = profile.internal_dns.enabled
     if cli.internal_dns_enabled is not None:
         internal_enabled = cli.internal_dns_enabled
     if req.internal_dns_enabled is not None:
         internal_enabled = req.internal_dns_enabled
-    internal_server = cli.internal_dns_server or settings.internal_dns.server
+    internal_server = cli.internal_dns_server or profile.internal_dns.server
     internal_dns = InternalDnsSettings(
         enabled=internal_enabled,
         server=internal_server,
-        domain_suffix=settings.internal_dns.domain_suffix,
+        domain_suffix=profile.internal_dns.domain_suffix,
     )
 
-    real_ip_enabled = settings.real_ip_proxy.enabled
+    real_ip_enabled = profile.real_ip_proxy.enabled
     if cli.real_ip_proxy_enabled is not None:
         real_ip_enabled = cli.real_ip_proxy_enabled
     if req.real_ip_proxy_enabled is not None:
         real_ip_enabled = req.real_ip_proxy_enabled
     real_ip_proxy = RealIpProxySettings(
         enabled=real_ip_enabled,
-        domain_suffix=settings.real_ip_proxy.domain_suffix,
+        domain_suffix=profile.real_ip_proxy.domain_suffix,
     )
 
     log_level = validate_log_level(req.log_level if req.log_level is not None else cli.log_level)
@@ -938,7 +1112,7 @@ def build_effective_request(
         log_level=log_level,
     )
 
-    check_mode = validate_check_mode(cli.check or settings.check)
+    check_mode = validate_check_mode(cli.check or profile.check)
     sing_box_bin = cli.sing_box_bin or settings.sing_box_bin or None
     return url, user_agent, options, check_mode, sing_box_bin
 
@@ -1084,7 +1258,24 @@ class LocalSubscriptionServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def parse_request_overrides(query_string: str, user_agent: str) -> RequestOverrides:
+def parse_profile_path(path: str) -> str | None:
+    if path in {"/", "/config.json"}:
+        return None
+    trimmed = path.strip("/")
+    if not trimmed or "/" in trimmed:
+        raise ProfileNotFoundError(f"unknown path: {path}")
+    if trimmed.endswith(".json"):
+        trimmed = trimmed[:-5]
+    if not PROFILE_NAME_RE.fullmatch(trimmed) or trimmed.lower() in RESERVED_PROFILE_NAMES:
+        raise ProfileNotFoundError(f"unknown path: {path}")
+    return trimmed
+
+
+def parse_request_overrides(
+    query_string: str,
+    user_agent: str,
+    profile_name: str | None = None,
+) -> RequestOverrides:
     params = parse_qs(query_string)
 
     def opt_bool(name: str) -> bool | None:
@@ -1096,6 +1287,7 @@ def parse_request_overrides(query_string: str, user_agent: str) -> RequestOverri
     log_values = params.get("log")
     log_level = validate_log_level(log_values[0]) if log_values else None
     return RequestOverrides(
+        profile_name=profile_name,
         user_agent=select_forwarded_user_agent(user_agent),
         tailscale_enabled=opt_bool("ts"),
         internal_dns_enabled=opt_bool("internal"),
@@ -1122,19 +1314,25 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
-            if path not in {"/", "/config.json"}:
+            try:
+                profile_name = parse_profile_path(path)
+            except ProfileNotFoundError:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             try:
                 req = parse_request_overrides(
                     parsed.query,
                     self.headers.get("User-Agent", DEFAULT_USER_AGENT),
+                    profile_name=profile_name,
                 )
             except ValueError as error:
                 self.send_error(HTTPStatus.BAD_REQUEST, str(error))
                 return
             try:
                 content = generator.config_for_request(req)
+            except ProfileNotFoundError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
             except (RuntimeError, ValueError) as error:
                 logger.log(f"{self.address_string()} - request failed: {error}")
                 self.send_error(HTTPStatus.BAD_GATEWAY, "subscription generation failed")
@@ -1185,7 +1383,10 @@ def command_enhance(args: argparse.Namespace) -> int:
     settings_path = _discover_settings_path(args.settings)
     settings = load_settings(settings_path)
     cli = _cli_overrides_from_args(args)
-    req = RequestOverrides(user_agent=args.user_agent or settings.user_agent or DEFAULT_USER_AGENT)
+    req = RequestOverrides(
+        profile_name=args.profile,
+        user_agent=args.user_agent or settings.user_agent or DEFAULT_USER_AGENT,
+    )
 
     # Resolve patch options without requiring a subscription URL when SOURCE is a local file.
     _, user_agent, options, check_mode, sing_box_bin = build_effective_request(
@@ -1242,7 +1443,7 @@ def command_serve(args: argparse.Namespace) -> int:
     cli = _cli_overrides_from_args(args)
 
     # Validate source configuration early so misconfigured startups fail fast.
-    resolve_subscription_url(settings, cli.source_url, cli.source_file)
+    validate_has_subscription_source(settings, cli.source_url, cli.source_file)
 
     listen = args.listen or settings.listen
     port = args.port if args.port is not None else settings.port
@@ -1265,7 +1466,14 @@ def command_serve(args: argparse.Namespace) -> int:
         logger.log(f"failed to bind http://{listen}:{port}: {error}")
         raise RuntimeError(f"failed to bind http://{listen}:{port}: {error}") from error
 
-    logger.log(f"Local subscription: http://{listen}:{port}/config.json (and http://{listen}:{port}/)")
+    profile_suffix = ""
+    if settings.profiles:
+        names = ", ".join(f"/{name}" for name in settings.profiles)
+        profile_suffix = f"; named profiles: {names}"
+    logger.log(
+        f"Local subscription: http://{listen}:{port}/config.json "
+        f"(and http://{listen}:{port}/{profile_suffix})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1646,7 +1854,7 @@ def command_install_service(args: argparse.Namespace) -> int:
     source_file = Path(args.source_file).resolve() if args.source_file else None
     if source_file is not None and not source_file.is_file():
         raise RuntimeError(f"subscription URL file does not exist: {source_file}")
-    resolve_subscription_url(settings, explicit_file=source_file)
+    validate_has_subscription_source(settings, explicit_file=source_file)
 
     listen = args.listen or settings.listen
     port = args.port if args.port is not None else settings.port
@@ -1775,6 +1983,7 @@ def build_parser() -> argparse.ArgumentParser:
     enhance.add_argument("source", metavar="SOURCE", help="Local JSON file or HTTP(S) URL")
     enhance.add_argument("output", metavar="OUTPUT", help="Output file path, or '-' for stdout")
     _add_feature_override_args(enhance)
+    enhance.add_argument("--profile", metavar="NAME", help="Use a named profile from settings.json")
     enhance.add_argument("--log-level", help="Override sing-box log.level")
     enhance.add_argument("-q", "--quiet", action="store_true", help="Suppress output message")
     enhance.set_defaults(handler=command_enhance)
@@ -1819,7 +2028,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
-    except (ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (ValueError, RuntimeError, ProfileNotFoundError, subprocess.CalledProcessError) as error:
         if sys.stderr is not None:
             print(f"{Path(sys.argv[0]).name}: {error}", file=sys.stderr)
         return 1

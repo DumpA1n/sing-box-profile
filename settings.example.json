@@ -25,5 +25,6 @@
     "domain_suffix": [
       "awswaf.com"
     ]
-  }
+  },
+  "profiles": {}
 }
