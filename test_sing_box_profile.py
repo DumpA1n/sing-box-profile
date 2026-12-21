@@ -2,6 +2,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
+import socket
 import tempfile
 import threading
 import unittest
@@ -361,6 +362,19 @@ class FetchAndValidationTests(unittest.TestCase):
         self.assertEqual(opener.open.call_count, 1)
         clock.sleep.assert_not_called()
 
+    def test_interleave_addrinfos_prefers_ipv4_alternating_with_ipv6(self):
+        infos = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606::1", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606::2", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.26.1.1", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.26.1.2", 443)),
+        ]
+        ordered = sbp._interleave_addrinfos(infos)
+        self.assertEqual(
+            [item[4][0] for item in ordered],
+            ["104.26.1.1", "2606::1", "104.26.1.2", "2606::2"],
+        )
+
     def test_validator_auto_skips_when_binary_missing(self):
         validator = sbp.SingBoxValidator()
         with patch.object(validator, "find_binary", return_value=None):
@@ -487,6 +501,38 @@ class GeneratorAndServiceTests(unittest.TestCase):
         )
         self.assertIn('WorkingDirectory="/home/user/my app"', unit)
         self.assertIn('ExecStart=/usr/bin/python3 "/home/user/my app/sing_box_profile.py" serve', unit)
+
+    def test_android_service_script_builders_and_cache_dir(self):
+        root_script = sbp.build_android_service_script(
+            backend="root",
+            python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
+            serve_args=["/data/adb/sing-box-profile/sing_box_profile.py", "serve", "--listen", "127.0.0.1"],
+            working_dir=PurePosixPath("/data/adb/sing-box-profile"),
+            pid_file=PurePosixPath("/data/adb/sing-box-profile-sync/sing-box-profile-sync.pid"),
+        )
+        self.assertTrue(root_script.startswith("#!/system/bin/sh\n"))
+        self.assertIn("getprop sys.boot_completed", root_script)
+        self.assertIn("chmod 700 /data/adb/sing-box-profile-sync", root_script)
+        self.assertIn(
+            "/data/data/com.termux/files/usr/bin/python3 /data/adb/sing-box-profile/sing_box_profile.py serve --listen 127.0.0.1 </dev/null >/dev/null 2>&1 &",
+            root_script,
+        )
+
+        termux_script = sbp.build_android_service_script(
+            backend="termux",
+            python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
+            serve_args=["/data/data/com.termux/files/home/app/sing_box_profile.py", "serve"],
+            working_dir=PurePosixPath("/data/data/com.termux/files/home/app"),
+            pid_file=PurePosixPath("/data/data/com.termux/files/home/.cache/sing-box-profile-sync/svc.pid"),
+        )
+        self.assertTrue(termux_script.startswith("#!/data/data/com.termux/files/usr/bin/sh\n"))
+        self.assertIn("termux-wake-lock", termux_script)
+        self.assertNotIn("getprop sys.boot_completed", termux_script)
+
+        with patch.dict("os.environ", {}, clear=True), \
+                patch("sing_box_profile.is_android", return_value=True), \
+                patch("sing_box_profile._is_root_posix", return_value=True):
+            self.assertEqual(sbp.default_cache_dir(), sbp.ANDROID_ROOT_CACHE_DIR)
 
     def test_http_server_routes_query_overrides_and_hot_reload(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -101,6 +101,8 @@
    | Windows | Task Scheduler（`pythonw.exe` 无窗口运行） | `sing-box-profile-sync` | `%LOCALAPPDATA%\sing-box-profile-sync\sync.log` |
    | macOS | LaunchAgent（`~/Library/LaunchAgents/`） | `com.sing-box-profile.sync` | `~/.cache/sing-box-profile-sync/sync.log` |
    | Linux | `systemd --user` | `sing-box-profile-sync` | `${XDG_CACHE_HOME:-~/.cache}/sing-box-profile-sync/sync.log` |
+   | Android（Root） | KernelSU / Magisk `/data/adb/service.d/` | `sing-box-profile-sync` | `/data/adb/sing-box-profile-sync/sync.log` |
+   | Android（Termux） | Termux:Boot（`~/.termux/boot/`） | `sing-box-profile-sync` | `~/.cache/sing-box-profile-sync/sync.log` |
 
 4. 卸载自启服务（保留 `settings.json`、订阅文件及客户端内的 Tailscale 状态）：
 
@@ -108,7 +110,7 @@
    python3 sing_box_profile.py uninstall-service
    ```
 
-5. 在 sing-box 客户端（SFM、sing-box Desktop 等）中添加远程订阅：默认配置填 `http://127.0.0.1:18080/` 或 `http://127.0.0.1:18080/config.json`，指定多条订阅时填 `http://127.0.0.1:18080/<name>`（或 `/<name>.json`）。
+5. 在 sing-box 客户端（SFM、SFA、sing-box Desktop 等）中添加远程订阅：默认配置填 `http://127.0.0.1:18080/` 或 `http://127.0.0.1:18080/config.json`，指定多条订阅时填 `http://127.0.0.1:18080/<name>`（或 `/<name>.json`）。
 
 ## 首次登录 Tailscale
 

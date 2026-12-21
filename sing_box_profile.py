@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -15,7 +16,10 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,7 +28,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
 
 DEFAULT_LISTEN_ADDRESS = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 18080
@@ -50,12 +54,15 @@ VALID_CHECK_MODES = ("auto", "always", "never")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESERVED_PROFILE_NAMES = frozenset({"health", "config"})
 MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
+ANDROID_ROOT_SERVICE_DIR = Path("/data/adb/service.d")
+ANDROID_ROOT_CACHE_DIR = Path("/data/adb/sing-box-profile-sync")
 
 # GUI clients abandon slow profile updates, so HTTP requests wait up to
 # FRESH_WAIT_SECONDS before falling back to the last validated cached copy.
 FRESH_WAIT_SECONDS = 10
 FETCH_TIMEOUT_SECONDS = 30
 FETCH_RETRY_DELAYS = (1, 2, 4)
+PER_ADDR_CONNECT_TIMEOUT = 5.0
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_SETTINGS_FILE = SCRIPT_DIR / "settings.json"
@@ -120,10 +127,23 @@ class PatchOptions:
     log_level: str | None = None
 
 
+def is_android() -> bool:
+    return sys.platform == "android" or (
+        sys.platform.startswith("linux") and bool(os.environ.get("ANDROID_ROOT"))
+    )
+
+
+def _is_root_posix() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def default_cache_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-    root = Path(base) if base else Path.home() / ".cache"
-    return root / "sing-box-profile-sync"
+    if base:
+        return Path(base) / "sing-box-profile-sync"
+    if is_android() and _is_root_posix():
+        return ANDROID_ROOT_CACHE_DIR
+    return Path.home() / ".cache" / "sing-box-profile-sync"
 
 
 def require_object(parent: dict[str, Any], key: str) -> dict[str, Any]:
@@ -899,6 +919,89 @@ def validate_has_subscription_source(
     raise RuntimeError("; ".join(errors))
 
 
+def _interleave_addrinfos(infos: list[Any]) -> list[Any]:
+    """Order IPv4 and IPv6 candidates alternately with IPv4 first to avoid dead-IPv6 stalls."""
+    v4 = [info for info in infos if info[0] == socket.AF_INET]
+    v6 = [info for info in infos if info[0] == socket.AF_INET6]
+    other = [info for info in infos if info[0] not in (socket.AF_INET, socket.AF_INET6)]
+    ordered: list[Any] = []
+    for idx in range(max(len(v4), len(v6))):
+        if idx < len(v4):
+            ordered.append(v4[idx])
+        if idx < len(v6):
+            ordered.append(v6[idx])
+    ordered.extend(other)
+    return ordered
+
+
+def _create_connection_bounded(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    host, port = address
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+        timeout = socket.getdefaulttimeout()
+    deadline = time.monotonic() + timeout if timeout is not None else None
+
+    infos = _interleave_addrinfos(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+
+    last_error: OSError | None = None
+    for index, (af, socktype, proto, _, sa) in enumerate(infos):
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = TimeoutError("timed out")
+                break
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            has_more = index + 1 < len(infos)
+            if remaining is not None:
+                attempt_timeout = min(remaining, PER_ADDR_CONNECT_TIMEOUT) if has_more else remaining
+                sock.settimeout(attempt_timeout)
+            elif timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            if deadline is not None:
+                sock.settimeout(max(0.1, deadline - time.monotonic()))
+            return sock
+        except OSError as error:
+            last_error = error
+            if sock is not None:
+                sock.close()
+
+    assert last_error is not None
+    raise last_error
+
+
+class _BoundedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_connection_bounded
+
+
+class _BoundedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_connection_bounded
+
+
+class _BoundedHTTPHandler(HTTPHandler):
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(_BoundedHTTPConnection, req)
+
+
+class _BoundedHTTPSHandler(HTTPSHandler):
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(_BoundedHTTPSConnection, req, context=self._context)
+
+
 def fetch_subscription(
     url: str,
     user_agent: str,
@@ -916,7 +1019,8 @@ def fetch_subscription(
         # A fresh opener picks up OS system proxy changes between attempts.
         request = Request(url, headers={"User-Agent": user_agent})
         try:
-            with build_opener().open(request, timeout=remaining) as response:
+            opener = build_opener(_BoundedHTTPHandler(), _BoundedHTTPSHandler())
+            with opener.open(request, timeout=remaining) as response:
                 return response.read()
         except HTTPError as error:
             last_error = f"HTTP {error.code}"
@@ -1857,6 +1961,179 @@ def _uninstall_linux_service(service_name: str) -> int:
     return 0
 
 
+def _android_service_backend() -> tuple[str, Path]:
+    if _is_root_posix() and (
+        ANDROID_ROOT_SERVICE_DIR.is_dir() or ANDROID_ROOT_SERVICE_DIR.parent.is_dir()
+    ):
+        return "root", ANDROID_ROOT_SERVICE_DIR
+    prefix = os.environ.get("PREFIX", "")
+    home = Path.home()
+    if "com.termux" in prefix or str(home).startswith("/data/data/com.termux"):
+        return "termux", home / ".termux" / "boot"
+    raise RuntimeError(
+        "Android service installation requires root (/data/adb/service.d) or Termux"
+    )
+
+
+def build_android_service_script(
+    backend: str,
+    python_exe: Path,
+    serve_args: list[str],
+    working_dir: Path,
+    pid_file: Path,
+) -> str:
+    shebang = "#!/system/bin/sh" if backend == "root" else "#!/data/data/com.termux/files/usr/bin/sh"
+    quoted_cmd = " ".join(shlex.quote(part) for part in [str(python_exe), *serve_args])
+    quoted_dir = shlex.quote(str(working_dir))
+    quoted_pid = shlex.quote(str(pid_file))
+    quoted_pid_dir = shlex.quote(str(pid_file.parent))
+
+    lines = [shebang]
+    if backend == "root":
+        lines.extend(
+            [
+                "i=0",
+                'while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 120 ]; do',
+                "    sleep 1",
+                "    i=$((i + 1))",
+                "done",
+                f"mkdir -p {quoted_pid_dir}",
+                f"chmod 700 {quoted_pid_dir} 2>/dev/null || true",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock",
+                f"mkdir -p {quoted_pid_dir}",
+            ]
+        )
+
+    lines.extend(
+        [
+            f"if [ -f {quoted_pid} ]; then",
+            f"    old_pid=$(cat {quoted_pid} 2>/dev/null)",
+            '    if [ -n "$old_pid" ] && grep -qa sing_box_profile.py "/proc/$old_pid/cmdline" 2>/dev/null; then',
+            '        kill "$old_pid" 2>/dev/null || true',
+            "        sleep 1",
+            "    fi",
+            "fi",
+            f"cd {quoted_dir} || exit 1",
+            f"{quoted_cmd} </dev/null >/dev/null 2>&1 &",
+            f"echo $! > {quoted_pid}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _pid_matches_service(pid: int) -> bool:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"sing_box_profile.py" in cmdline
+
+
+def _stop_android_service(pid_file: Path) -> None:
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pid = None
+        if pid is not None and _pid_matches_service(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and _pid_matches_service(pid):
+                time.sleep(0.1)
+            if _pid_matches_service(pid):
+                try:
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+
+
+def _validate_service_filename(service_name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", service_name):
+        raise ValueError(f"invalid service name '{service_name}'")
+    return service_name
+
+
+def _install_android_service(
+    service_name: str,
+    serve_args: list[str],
+    working_dir: Path,
+    endpoints_summary: str,
+    log_file: Path,
+    force: bool,
+    start_now: bool,
+) -> int:
+    _validate_service_filename(service_name)
+    backend, service_dir = _android_service_backend()
+    script_path = service_dir / f"{service_name}.sh"
+    if script_path.exists() and not force:
+        raise RuntimeError(
+            f"Android service script '{script_path}' already exists. Use --force to replace it."
+        )
+
+    cache_dir = default_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if backend == "root":
+        os.chmod(cache_dir, 0o700)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    pid_file = cache_dir / f"{service_name}.pid"
+    python_exe = Path(sys.executable).resolve()
+    script_bytes = build_android_service_script(
+        backend=backend,
+        python_exe=python_exe,
+        serve_args=serve_args,
+        working_dir=working_dir,
+        pid_file=pid_file,
+    ).encode("utf-8")
+    atomic_write_bytes(script_path, script_bytes)
+    os.chmod(script_path, 0o755)
+
+    if start_now:
+        _stop_android_service(pid_file)
+        proc = subprocess.Popen(
+            [str(python_exe), *serve_args],
+            cwd=str(working_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        atomic_write_bytes(pid_file, f"{proc.pid}\n".encode("utf-8"))
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"service exited immediately with code {proc.returncode}; check {log_file}"
+            )
+
+    print(f"Installed Android service ({backend}) {script_path}: {endpoints_summary}")
+    return 0
+
+
+def _uninstall_android_service(service_name: str) -> int:
+    _validate_service_filename(service_name)
+    backend, service_dir = _android_service_backend()
+    pid_file = default_cache_dir() / f"{service_name}.pid"
+    _stop_android_service(pid_file)
+    script_path = service_dir / f"{service_name}.sh"
+    if script_path.exists():
+        script_path.unlink()
+    print(f"Removed Android service ({backend}) {script_path}")
+    return 0
+
+
 def _default_service_identifier() -> str:
     return DEFAULT_MACOS_LABEL if sys.platform == "darwin" else DEFAULT_SERVICE_NAME
 
@@ -1906,6 +2183,16 @@ def command_install_service(args: argparse.Namespace) -> int:
             force=args.force,
             start_now=start_now,
         )
+    if is_android():
+        return _install_android_service(
+            service_name=service_name,
+            serve_args=serve_args,
+            working_dir=script_path.parent,
+            endpoints_summary=endpoints_summary,
+            log_file=log_file,
+            force=args.force,
+            start_now=start_now,
+        )
     if sys.platform.startswith("linux"):
         return _install_linux_service(
             service_name=service_name,
@@ -1925,6 +2212,8 @@ def command_uninstall_service(args: argparse.Namespace) -> int:
         return _uninstall_windows_service(service_name)
     if sys.platform == "darwin":
         return _uninstall_macos_service(service_name)
+    if is_android():
+        return _uninstall_android_service(service_name)
     if sys.platform.startswith("linux"):
         return _uninstall_linux_service(service_name)
     raise RuntimeError(f"unsupported platform for service uninstallation: {sys.platform}")
@@ -2014,7 +2303,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     install = subparsers.add_parser(
         "install-service",
-        help="Install and start user autostart service (Windows/macOS/Linux)",
+        help="Install and start user autostart service (Windows/macOS/Linux/Android)",
     )
     install.add_argument("--settings", metavar="FILE", help="Path to settings JSON")
     install.add_argument("--source-file", metavar="FILE", help="Optional upstream URL file override")
@@ -2028,7 +2317,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     uninstall = subparsers.add_parser(
         "uninstall-service",
-        help="Stop and remove the user autostart service (Windows/macOS/Linux)",
+        help="Stop and remove the user autostart service (Windows/macOS/Linux/Android)",
     )
     uninstall.add_argument("--name", help="Service / task / LaunchAgent identifier")
     uninstall.set_defaults(handler=command_uninstall_service)
