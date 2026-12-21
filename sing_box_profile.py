@@ -1447,6 +1447,18 @@ def command_enhance(args: argparse.Namespace) -> int:
     return 0
 
 
+def format_subscription_endpoints(settings: AppSettings, listen: str, port: int) -> str:
+    base = f"http://{listen}:{port}"
+    if not settings.profiles:
+        return f"{base}/"
+    urls = ", ".join(f"{base}/{name}" for name in settings.profiles)
+    if settings.default_profile:
+        if len(settings.profiles) == 1:
+            return f"{urls} (default: {base}/)"
+        return f"{urls} (default: {base}/ -> {settings.default_profile})"
+    return urls
+
+
 def command_serve(args: argparse.Namespace) -> int:
     settings_path = _discover_settings_path(args.settings)
     settings = load_settings(settings_path)
@@ -1476,16 +1488,7 @@ def command_serve(args: argparse.Namespace) -> int:
         logger.log(f"failed to bind http://{listen}:{port}: {error}")
         raise RuntimeError(f"failed to bind http://{listen}:{port}: {error}") from error
 
-    if settings.profiles:
-        names = ", ".join(f"http://{listen}:{port}/{name}" for name in settings.profiles)
-        default_note = (
-            f" (default '/' -> {settings.default_profile})"
-            if settings.default_profile
-            else ""
-        )
-        logger.log(f"Local subscriptions: {names}{default_note}")
-    else:
-        logger.log(f"Local subscription: http://{listen}:{port}/config.json (and http://{listen}:{port}/)")
+    logger.log(f"Local subscriptions: {format_subscription_endpoints(settings, listen, port)}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1530,6 +1533,7 @@ def _install_windows_service(
     working_dir: Path,
     listen: str,
     port: int,
+    endpoints_summary: str,
     force: bool,
     start_now: bool,
 ) -> int:
@@ -1608,7 +1612,6 @@ $registeredTask = Get-ScheduledTask -TaskName $TaskName
     Executable = $PythonExe
 } | Format-List
 """
-    local_url = f"http://{listen}:{port}/config.json"
     with tempfile.TemporaryDirectory(prefix="sing-box-install-") as temp_dir:
         ps_file = Path(temp_dir) / "install.ps1"
         ps_file.write_text(ps_script, encoding="utf-8")
@@ -1630,7 +1633,7 @@ $registeredTask = Get-ScheduledTask -TaskName $TaskName
             "-WorkingDirectory",
             str(working_dir),
             "-LocalUrl",
-            local_url,
+            endpoints_summary,
             "-ListenAddress",
             listen,
             "-ListenPort",
@@ -1725,8 +1728,7 @@ def _install_macos_service(
     label: str,
     serve_args: list[str],
     working_dir: Path,
-    listen: str,
-    port: int,
+    endpoints_summary: str,
     log_file: Path,
     force: bool,
     start_now: bool,
@@ -1754,7 +1756,7 @@ def _install_macos_service(
             detail = (result.stderr or result.stdout or "").strip()
             raise RuntimeError(f"launchctl bootstrap failed: {detail}")
 
-    print(f"Installed LaunchAgent {label}: http://{listen}:{port}/config.json")
+    print(f"Installed LaunchAgent {label}: {endpoints_summary}")
     return 0
 
 
@@ -1809,8 +1811,7 @@ def _install_linux_service(
     service_name: str,
     serve_args: list[str],
     working_dir: Path,
-    listen: str,
-    port: int,
+    endpoints_summary: str,
     log_file: Path,
     force: bool,
     start_now: bool,
@@ -1836,7 +1837,7 @@ def _install_linux_service(
     if start_now and force:
         subprocess.run(["systemctl", "--user", "restart", f"{service_name}.service"], check=True)
 
-    print(f"Installed systemd user unit {service_name}.service: http://{listen}:{port}/config.json")
+    print(f"Installed systemd user unit {service_name}.service: {endpoints_summary}")
     return 0
 
 
@@ -1882,6 +1883,7 @@ def command_install_service(args: argparse.Namespace) -> int:
     )
     service_name = args.name or _default_service_identifier()
     start_now = not args.no_start
+    endpoints_summary = format_subscription_endpoints(settings, listen, port)
 
     if os.name == "nt":
         return _install_windows_service(
@@ -1890,6 +1892,7 @@ def command_install_service(args: argparse.Namespace) -> int:
             working_dir=script_path.parent,
             listen=listen,
             port=port,
+            endpoints_summary=endpoints_summary,
             force=args.force,
             start_now=start_now,
         )
@@ -1898,8 +1901,7 @@ def command_install_service(args: argparse.Namespace) -> int:
             label=service_name,
             serve_args=serve_args,
             working_dir=script_path.parent,
-            listen=listen,
-            port=port,
+            endpoints_summary=endpoints_summary,
             log_file=log_file,
             force=args.force,
             start_now=start_now,
@@ -1909,8 +1911,7 @@ def command_install_service(args: argparse.Namespace) -> int:
             service_name=service_name,
             serve_args=serve_args,
             working_dir=script_path.parent,
-            listen=listen,
-            port=port,
+            endpoints_summary=endpoints_summary,
             log_file=log_file,
             force=args.force,
             start_now=start_now,

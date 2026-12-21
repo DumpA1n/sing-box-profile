@@ -434,6 +434,39 @@ class GeneratorAndServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sbp.parse_request_overrides("ts=maybe", "SFM")
 
+    def test_format_subscription_endpoints(self):
+        single = sbp.AppSettings(
+            default_profile="primary",
+            profiles={"primary": sbp.ProfileConfig(url="https://a.invalid/sub")},
+        )
+        self.assertEqual(
+            sbp.format_subscription_endpoints(single, "127.0.0.1", 18080),
+            "http://127.0.0.1:18080/primary (default: http://127.0.0.1:18080/)",
+        )
+        multi_with_default = sbp.AppSettings(
+            default_profile="primary",
+            profiles={
+                "primary": sbp.ProfileConfig(url="https://a.invalid/sub"),
+                "backup": sbp.ProfileConfig(url="https://b.invalid/sub"),
+            },
+        )
+        self.assertEqual(
+            sbp.format_subscription_endpoints(multi_with_default, "127.0.0.1", 18080),
+            "http://127.0.0.1:18080/primary, http://127.0.0.1:18080/backup "
+            "(default: http://127.0.0.1:18080/ -> primary)",
+        )
+        multi_no_default = sbp.AppSettings(
+            default_profile=None,
+            profiles={
+                "a": sbp.ProfileConfig(url="https://a.invalid/sub"),
+                "b": sbp.ProfileConfig(url="https://b.invalid/sub"),
+            },
+        )
+        self.assertEqual(
+            sbp.format_subscription_endpoints(multi_no_default, "127.0.0.1", 18080),
+            "http://127.0.0.1:18080/a, http://127.0.0.1:18080/b",
+        )
+
     def test_macos_plist_and_linux_unit_builders(self):
         plist_bytes = sbp.build_macos_plist_bytes(
             label="com.sing-box-profile.sync",
