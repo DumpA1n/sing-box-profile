@@ -1,6 +1,5 @@
 {
-  "subscription_url": "",
-  "subscription_url_file": "subscription-url.txt",
+  "default_profile": "main",
   "user_agent": "",
   "listen": "127.0.0.1",
   "port": 18080,
@@ -26,5 +25,9 @@
       "awswaf.com"
     ]
   },
-  "profiles": {}
+  "profiles": {
+    "main": {
+      "url_file": "subscription-url.txt"
+    }
+  }
 }

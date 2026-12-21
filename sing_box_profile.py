@@ -36,7 +36,6 @@ DEFAULT_CHECK_MODE = "auto"
 DEFAULT_TS_STATE_DIR = "tailscale"
 DEFAULT_TS_AUTH_KEY_FILE = "auth-key.txt"
 DEFAULT_INTERNAL_DNS_SERVER = "192.168.1.1"
-DEFAULT_SUBSCRIPTION_URL_FILE = "subscription-url.txt"
 
 TS_TAG = "ts-ep"
 TS_DNS_TAG = "DNS-TS"
@@ -85,8 +84,8 @@ class RealIpProxySettings:
 
 @dataclass(frozen=True)
 class ProfileConfig:
-    subscription_url: str = ""
-    subscription_url_file: Path | None = None
+    url: str = ""
+    url_file: Path | None = None
     user_agent: str = ""
     check: str = DEFAULT_CHECK_MODE
     tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
@@ -97,8 +96,7 @@ class ProfileConfig:
 @dataclass(frozen=True)
 class AppSettings:
     base_dir: Path = SCRIPT_DIR
-    subscription_url: str = ""
-    subscription_url_file: Path | None = None
+    default_profile: str | None = None
     user_agent: str = ""
     listen: str = DEFAULT_LISTEN_ADDRESS
     port: int = DEFAULT_LISTEN_PORT
@@ -339,16 +337,14 @@ def _parse_profiles(
             raise ValueError(f"profiles.{name} must be a JSON object")
 
         prefix = f"profiles.{name}"
-        sub_url = _parse_string(entry.get("subscription_url"), "", f"{prefix}.subscription_url")
+        sub_url = _parse_string(entry.get("url"), "", f"{prefix}.url")
         sub_file = (
-            _resolve_relative_path(entry.get("subscription_url_file"), base_dir)
-            if "subscription_url_file" in entry
+            _resolve_relative_path(entry.get("url_file"), base_dir)
+            if "url_file" in entry
             else None
         )
         if not sub_url and sub_file is None:
-            raise ValueError(
-                f"{prefix} must specify subscription_url or subscription_url_file"
-            )
+            raise ValueError(f"{prefix} must specify url or url_file")
         ua = _parse_string(entry.get("user_agent"), default_user_agent, f"{prefix}.user_agent")
         check_mode = validate_check_mode(
             _parse_string(entry.get("check"), default_check, f"{prefix}.check")
@@ -370,8 +366,8 @@ def _parse_profiles(
             f"{prefix}.real_ip_proxy",
         )
         profiles[name] = ProfileConfig(
-            subscription_url=sub_url,
-            subscription_url_file=sub_file,
+            url=sub_url,
+            url_file=sub_file,
             user_agent=ua,
             check=check_mode,
             tailscale=ts,
@@ -381,11 +377,26 @@ def _parse_profiles(
     return profiles
 
 
+def _resolve_default_profile_name(
+    raw: Any,
+    profiles: dict[str, ProfileConfig],
+) -> str | None:
+    explicit = _parse_string(raw, "", "default_profile")
+    if explicit:
+        if explicit not in profiles:
+            raise ValueError(f"default_profile '{explicit}' is not defined in profiles")
+        return explicit
+    if len(profiles) == 1:
+        return next(iter(profiles))
+    if "main" in profiles:
+        return "main"
+    return None
+
+
 def load_settings(path: Path | None) -> AppSettings:
     if path is None:
         return AppSettings(
             base_dir=SCRIPT_DIR,
-            subscription_url_file=SCRIPT_DIR / DEFAULT_SUBSCRIPTION_URL_FILE,
             tailscale=TailscaleSettings(auth_key_file=SCRIPT_DIR / DEFAULT_TS_AUTH_KEY_FILE),
         )
 
@@ -404,15 +415,6 @@ def load_settings(path: Path | None) -> AppSettings:
         raise ValueError(f"settings file {resolved} must contain a JSON object")
 
     base_dir = resolved.parent
-    subscription_url = _parse_string(data.get("subscription_url"), "", "subscription_url")
-    if "subscription_url_file" in data:
-        subscription_url_file = _resolve_relative_path(data.get("subscription_url_file"), base_dir)
-    elif "profiles" in data and not subscription_url:
-        default_file = (base_dir / DEFAULT_SUBSCRIPTION_URL_FILE).resolve()
-        subscription_url_file = default_file if default_file.is_file() else None
-    else:
-        subscription_url_file = (base_dir / DEFAULT_SUBSCRIPTION_URL_FILE).resolve()
-
     user_agent = _parse_string(data.get("user_agent"), "", "user_agent")
     listen = _parse_string(data.get("listen"), DEFAULT_LISTEN_ADDRESS, "listen") or DEFAULT_LISTEN_ADDRESS
     raw_port = data.get("port", DEFAULT_LISTEN_PORT)
@@ -448,11 +450,11 @@ def load_settings(path: Path | None) -> AppSettings:
         internal_dns,
         real_ip_proxy,
     )
+    default_profile = _resolve_default_profile_name(data.get("default_profile"), profiles)
 
     return AppSettings(
         base_dir=base_dir,
-        subscription_url=subscription_url,
-        subscription_url_file=subscription_url_file,
+        default_profile=default_profile,
         user_agent=user_agent,
         listen=listen,
         port=port,
@@ -824,20 +826,30 @@ def normalize_subscription_url(raw: str) -> str:
     return value
 
 
-def resolve_profile(settings: AppSettings, profile_name: str | None) -> ProfileConfig:
-    if profile_name is None:
-        return ProfileConfig(
-            subscription_url=settings.subscription_url,
-            subscription_url_file=settings.subscription_url_file,
-            user_agent=settings.user_agent,
-            check=settings.check,
-            tailscale=settings.tailscale,
-            internal_dns=settings.internal_dns,
-            real_ip_proxy=settings.real_ip_proxy,
-        )
-    profile = settings.profiles.get(profile_name)
+def _fallback_profile(settings: AppSettings) -> ProfileConfig:
+    return ProfileConfig(
+        user_agent=settings.user_agent,
+        check=settings.check,
+        tailscale=settings.tailscale,
+        internal_dns=settings.internal_dns,
+        real_ip_proxy=settings.real_ip_proxy,
+    )
+
+
+def resolve_profile(
+    settings: AppSettings,
+    profile_name: str | None,
+    *,
+    allow_fallback: bool = False,
+) -> ProfileConfig:
+    target = profile_name if profile_name is not None else settings.default_profile
+    if target is None:
+        if allow_fallback:
+            return _fallback_profile(settings)
+        raise ProfileNotFoundError("no default profile is configured")
+    profile = settings.profiles.get(target)
     if profile is None:
-        raise ProfileNotFoundError(f"unknown profile: {profile_name}")
+        raise ProfileNotFoundError(f"unknown profile: {target}")
     return profile
 
 
@@ -854,17 +866,17 @@ def resolve_subscription_url(
         return normalize_subscription_url(raw)
     if explicit_url:
         return normalize_subscription_url(explicit_url)
-    if profile.subscription_url:
-        return normalize_subscription_url(profile.subscription_url)
-    if profile.subscription_url_file is not None:
+    if profile.url:
+        return normalize_subscription_url(profile.url)
+    if profile.url_file is not None:
         try:
-            raw = profile.subscription_url_file.read_text(encoding="utf-8-sig")
+            raw = profile.url_file.read_text(encoding="utf-8-sig")
         except OSError as error:
             raise RuntimeError(
-                f"cannot read subscription URL file {profile.subscription_url_file}: {error}"
+                f"cannot read subscription URL file {profile.url_file}: {error}"
             ) from error
         return normalize_subscription_url(raw)
-    raise RuntimeError("no subscription URL configured in settings or command-line arguments")
+    raise RuntimeError("no subscription URL configured in profiles or command-line arguments")
 
 
 def validate_has_subscription_source(
@@ -873,25 +885,18 @@ def validate_has_subscription_source(
     explicit_file: Path | None = None,
 ) -> None:
     if explicit_url or explicit_file is not None:
-        resolve_subscription_url(resolve_profile(settings, None), explicit_url, explicit_file)
+        resolve_subscription_url(_fallback_profile(settings), explicit_url, explicit_file)
         return
+    if not settings.profiles:
+        raise RuntimeError("no profiles configured in settings.json and no source URL provided")
     errors: list[str] = []
-    default_profile = resolve_profile(settings, None)
-    if default_profile.subscription_url or default_profile.subscription_url_file is not None:
-        try:
-            resolve_subscription_url(default_profile)
-            return
-        except (RuntimeError, ValueError) as error:
-            errors.append(f"default: {error}")
     for name, profile in settings.profiles.items():
         try:
             resolve_subscription_url(profile)
             return
         except (RuntimeError, ValueError) as error:
             errors.append(f"profiles.{name}: {error}")
-    if errors:
-        raise RuntimeError("; ".join(errors))
-    raise RuntimeError("no subscription URL configured in settings or command-line arguments")
+    raise RuntimeError("; ".join(errors))
 
 
 def fetch_subscription(
@@ -1064,7 +1069,12 @@ def build_effective_request(
     cli: CliOverrides,
     req: RequestOverrides,
 ) -> tuple[str, str, PatchOptions, str, str | None]:
-    profile = resolve_profile(settings, req.profile_name)
+    has_cli_source = bool(cli.source_url or cli.source_file is not None)
+    profile = resolve_profile(
+        settings,
+        req.profile_name,
+        allow_fallback=has_cli_source and req.profile_name is None,
+    )
     url = resolve_subscription_url(profile, cli.source_url, cli.source_file)
     user_agent = cli.user_agent or profile.user_agent or req.user_agent or DEFAULT_USER_AGENT
 
@@ -1466,14 +1476,16 @@ def command_serve(args: argparse.Namespace) -> int:
         logger.log(f"failed to bind http://{listen}:{port}: {error}")
         raise RuntimeError(f"failed to bind http://{listen}:{port}: {error}") from error
 
-    profile_suffix = ""
     if settings.profiles:
-        names = ", ".join(f"/{name}" for name in settings.profiles)
-        profile_suffix = f"; named profiles: {names}"
-    logger.log(
-        f"Local subscription: http://{listen}:{port}/config.json "
-        f"(and http://{listen}:{port}/{profile_suffix})"
-    )
+        names = ", ".join(f"http://{listen}:{port}/{name}" for name in settings.profiles)
+        default_note = (
+            f" (default '/' -> {settings.default_profile})"
+            if settings.default_profile
+            else ""
+        )
+        logger.log(f"Local subscriptions: {names}{default_note}")
+    else:
+        logger.log(f"Local subscription: http://{listen}:{port}/config.json (and http://{listen}:{port}/)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

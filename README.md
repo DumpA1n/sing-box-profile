@@ -10,7 +10,7 @@
 | `settings.example.json` | 配置文件模板，复制到本地并重命名为 `settings.json` 使用 |
 | `test_sing_box_profile.py` | 单元测试，运行 `python -m unittest` 验证 |
 | `settings.json` | 本机配置文件（不入库），每次请求自动热加载 |
-| `subscription-url.txt` | 可选，存放上游原始 HTTP(S) 订阅地址（不入库，也兼容 `[url](url)` 形式） |
+| `subscription-url.txt` / `*.url` | 存放各订阅的原始 HTTP(S) 地址（不入库，也兼容 `[url](url)` 形式） |
 | `auth-key.txt` | 可选，存放 Tailscale auth key（不入库） |
 
 ## 补丁模块
@@ -27,13 +27,13 @@
 
 ## 配置示例
 
-复制 `settings.example.json` 为 `settings.json`，按设备用途调整开关。未写出的字段使用内置默认值。
+复制 `settings.example.json` 为 `settings.json`。顶层放置全局默认值，所有订阅统一定义在 `profiles` 中（每项用 `url` 或 `url_file` 指定来源，按需覆盖顶层 `user_agent`、`check`、`tailscale`、`internal_dns`、`real_ip_proxy`）。
 
-### 个人设备（开启 Tailscale，关闭内网规则）
+### 个人设备（开启 Tailscale，支持多条订阅切换）
 
 ```json
 {
-  "subscription_url_file": "subscription-url.txt",
+  "default_profile": "main",
   "tailscale": {
     "enabled": true,
     "state_directory": "tailscale"
@@ -44,6 +44,15 @@
   "real_ip_proxy": {
     "enabled": true,
     "domain_suffix": ["awswaf.com"]
+  },
+  "profiles": {
+    "main": {
+      "url_file": "subscription-url.txt"
+    },
+    "backup": {
+      "url_file": "backup.url",
+      "user_agent": "sing-box/1.14.0"
+    }
   }
 }
 ```
@@ -52,7 +61,7 @@
 
 ```json
 {
-  "subscription_url_file": "subscription-url.txt",
+  "default_profile": "main",
   "tailscale": {
     "enabled": false
   },
@@ -64,36 +73,16 @@
   "real_ip_proxy": {
     "enabled": true,
     "domain_suffix": ["awswaf.com"]
-  }
-}
-```
-
-### 多条订阅并存（按路径切换）
-
-在 `settings.json` 中添加 `profiles` 字段后，同一服务按路径分发多条订阅，未单独覆盖的字段继承顶层默认配置：
-
-```json
-{
-  "subscription_url_file": "subscription-url.txt",
-  "tailscale": {
-    "enabled": true
-  },
-  "real_ip_proxy": {
-    "enabled": true,
-    "domain_suffix": ["awswaf.com"]
   },
   "profiles": {
-    "backup": {
-      "subscription_url_file": "backup.url",
-      "user_agent": "sing-box/1.14.0"
+    "main": {
+      "url_file": "subscription-url.txt"
     }
   }
 }
 ```
 
-客户端可同时添加主订阅 `http://127.0.0.1:18080/` 和备用订阅 `http://127.0.0.1:18080/backup`（或 `/backup.json`），直接在客户端列表内切换，且共用同一 Tailscale 节点身份。
-
-也可直接将订阅地址写入 `subscription_url` 字段，代替单独的 `subscription-url.txt`。修改 `settings.json` 中除 `listen` 和 `port` 之外的字段（包括增删 `profiles`）后，无需重启服务，下次客户端刷新订阅即生效。
+修改 `settings.json` 中除 `listen` 和 `port` 之外的字段（包括增删 `profiles`）后无需重启服务，下次客户端刷新订阅即生效。
 
 ## 安装与自启
 
@@ -119,18 +108,18 @@
    python3 sing_box_profile.py uninstall-service
    ```
 
-5. 在 sing-box 客户端（SFM、sing-box Desktop 等）中添加远程订阅，地址填写 `http://127.0.0.1:18080/config.json` 或 `http://127.0.0.1:18080/`。
+5. 在 sing-box 客户端（SFM、sing-box Desktop 等）中添加远程订阅：默认配置填 `http://127.0.0.1:18080/` 或 `http://127.0.0.1:18080/config.json`，指定多条订阅时填 `http://127.0.0.1:18080/<name>`（或 `/<name>.json`）。
 
 ## 首次登录 Tailscale
 
 启用内置 `tailscale` endpoint 时，先退出系统中的独立 Tailscale 客户端，防止两个 TUN 冲突。sing-box 内核需编译包含 `with_tailscale` 特性。
 
-- **交互式授权**：临时将客户端订阅地址设为 `http://127.0.0.1:18080/?log=info` 并连接，从客户端日志中打开 Tailscale 登录链接完成授权。节点身份保存在 `state_directory` 后，将地址改回 `http://127.0.0.1:18080/`。
+- **交互式授权**：临时将客户端订阅地址设为 `http://127.0.0.1:18080/?log=info` 并连接，从客户端日志中打开 Tailscale 登录链接完成授权。节点身份保存在 `state_directory` 后，将地址改回 `http://127.0.0.1:18080/`。多条订阅共用同一 `state_directory`，切换订阅无需重新登录。
 - **Auth Key 授权**：在 Tailscale 控制台生成 auth key，写入 `auth-key.txt` 或 `settings.json` 的 `tailscale.auth_key` 字段，连接后自动注册。
 
 ## HTTP 接口与常用命令
 
-- **订阅地址**：`GET /` 与 `GET /config.json` 指向顶层主订阅；`GET /<name>` 与 `GET /<name>.json` 指向 `settings.json` 中 `profiles.<name>` 对应的订阅。自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`（可通过顶层或单个 profile 的 `user_agent` 强制覆盖）。
+- **订阅地址**：`GET /<name>` 与 `GET /<name>.json` 返回 `profiles.<name>` 对应的订阅；`GET /` 与 `GET /config.json` 指向 `default_profile`（未指定时，若 `profiles` 只有一项则指向该项，否则在存在 `main` 时指向 `main`）。自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`。
 - **查询参数覆盖**：支持 `?log=<level>`、`?ts=0|1`、`?internal=0|1`、`?real_ip=0|1`，仅作用于当前请求，优先级高于 `settings.json`。
 - **健康检查**：`GET /health` 返回 HTTP `204`。
 - **拉取、校验与缓存**：上游拉取在 30 秒总超时内按 1/2/4 秒退避重试，每次重试重新读取系统代理。`check` 默认值为 `auto`，发现 `sing-box` CLI 时（包括 macOS Homebrew 路径）在写缓存前执行 `sing-box check`，未安装 CLI 时自动跳过；设为 `always` 可强制校验。请求最多等待 10 秒获取最新配置，超时或上游失败时返回上次校验通过的本地缓存。

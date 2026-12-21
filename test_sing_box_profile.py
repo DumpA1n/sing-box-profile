@@ -57,16 +57,17 @@ class SettingsTests(unittest.TestCase):
             settings_file.write_text(
                 json.dumps(
                     {
-                        "subscription_url_file": "sub.txt",
                         "tailscale": {"enabled": True},
                         "internal_dns": {"enabled": False},
                         "real_ip_proxy": {"enabled": True, "domain_suffix": ["awswaf.com"]},
+                        "profiles": {"main": {"url_file": "sub.txt"}},
                     }
                 ),
                 encoding="utf-8",
             )
             settings = sbp.load_settings(settings_file)
-            self.assertEqual(settings.subscription_url_file, (root / "sub.txt").resolve())
+            self.assertEqual(settings.default_profile, "main")
+            self.assertEqual(settings.profiles["main"].url_file, (root / "sub.txt").resolve())
             self.assertTrue(settings.tailscale.enabled)
             self.assertEqual(settings.tailscale.state_directory, "tailscale")
             self.assertFalse(settings.internal_dns.enabled)
@@ -86,7 +87,8 @@ class SettingsTests(unittest.TestCase):
                             "enabled": True,
                             "server": "not-an-ip",
                             "domain_suffix": ["lab.example"],
-                        }
+                        },
+                        "profiles": {"main": {"url": "https://example.invalid/sub"}},
                     }
                 ),
                 encoding="utf-8",
@@ -101,29 +103,46 @@ class SettingsTests(unittest.TestCase):
             settings_file.write_text(
                 json.dumps(
                     {
-                        "subscription_url": "https://main.invalid/sub",
+                        "default_profile": "main",
                         "tailscale": {"enabled": True, "state_directory": "ts-state"},
                         "real_ip_proxy": {"enabled": True, "domain_suffix": ["awswaf.com"]},
                         "profiles": {
+                            "main": {"url": "https://main.invalid/sub"},
                             "backup": {
-                                "subscription_url_file": "backup.url",
+                                "url_file": "backup.url",
                                 "user_agent": "sing-box/1.14.0",
                                 "tailscale": {"enabled": False},
-                            }
+                            },
                         },
                     }
                 ),
                 encoding="utf-8",
             )
             settings = sbp.load_settings(settings_file)
+            self.assertEqual(settings.default_profile, "main")
             self.assertIn("backup", settings.profiles)
             backup = settings.profiles["backup"]
-            self.assertEqual(backup.subscription_url_file, (root / "backup.url").resolve())
+            self.assertEqual(backup.url_file, (root / "backup.url").resolve())
             self.assertEqual(backup.user_agent, "sing-box/1.14.0")
             self.assertFalse(backup.tailscale.enabled)
             self.assertEqual(backup.tailscale.state_directory, "ts-state")
             self.assertTrue(backup.real_ip_proxy.enabled)
             self.assertEqual(backup.real_ip_proxy.domain_suffix, ("awswaf.com",))
+
+    def test_invalid_default_profile_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "missing",
+                        "profiles": {"main": {"url": "https://example.invalid/sub"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                sbp.load_settings(settings_file)
 
     def test_invalid_or_reserved_profile_names_raise(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +152,7 @@ class SettingsTests(unittest.TestCase):
                     json.dumps(
                         {
                             "profiles": {
-                                bad_name: {"subscription_url": "https://example.invalid/sub"}
+                                bad_name: {"url": "https://example.invalid/sub"}
                             }
                         }
                     ),
@@ -368,9 +387,9 @@ class GeneratorAndServiceTests(unittest.TestCase):
             settings_file.write_text(
                 json.dumps(
                     {
-                        "subscription_url": "https://example.invalid/sub",
                         "check": "never",
                         "tailscale": {"enabled": True},
+                        "profiles": {"main": {"url": "https://example.invalid/sub"}},
                     }
                 ),
                 encoding="utf-8",
@@ -443,10 +462,10 @@ class GeneratorAndServiceTests(unittest.TestCase):
             settings_file.write_text(
                 json.dumps(
                     {
-                        "subscription_url": "https://example.invalid/sub",
                         "check": "never",
                         "tailscale": {"enabled": True},
                         "internal_dns": {"enabled": False},
+                        "profiles": {"main": {"url": "https://example.invalid/sub"}},
                     }
                 ),
                 encoding="utf-8",
@@ -480,7 +499,6 @@ class GeneratorAndServiceTests(unittest.TestCase):
                     settings_file.write_text(
                         json.dumps(
                             {
-                                "subscription_url": "https://example.invalid/sub",
                                 "check": "never",
                                 "tailscale": {"enabled": False},
                                 "internal_dns": {
@@ -488,6 +506,7 @@ class GeneratorAndServiceTests(unittest.TestCase):
                                     "server": "192.168.1.1",
                                     "domain_suffix": ["lab.example"],
                                 },
+                                "profiles": {"main": {"url": "https://example.invalid/sub"}},
                             }
                         ),
                         encoding="utf-8",
@@ -512,15 +531,16 @@ class GeneratorAndServiceTests(unittest.TestCase):
                 settings_file.write_text(
                     json.dumps(
                         {
-                            "subscription_url": "https://example.invalid/sub",
+                            "default_profile": "main",
                             "check": "never",
                             "tailscale": {"enabled": True},
                             "profiles": {
+                                "main": {"url": "https://example.invalid/sub"},
                                 "backup": {
-                                    "subscription_url_file": "backup.url",
+                                    "url_file": "backup.url",
                                     "user_agent": "sing-box/1.14.0",
                                     "tailscale": {"enabled": False},
-                                }
+                                },
                             },
                         }
                     ),
@@ -535,6 +555,23 @@ class GeneratorAndServiceTests(unittest.TestCase):
                     with urlopen(f"http://127.0.0.1:{port}/backup.json?ts=1", timeout=5) as resp:
                         backup_ts_data = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(backup_ts_data["endpoints"][0]["tag"], sbp.TS_TAG)
+
+                # Multi-profile without default_profile or 'main' returns 404 on /.
+                settings_file.write_text(
+                    json.dumps(
+                        {
+                            "check": "never",
+                            "profiles": {
+                                "a": {"url": "https://a.invalid/sub"},
+                                "b": {"url": "https://b.invalid/sub"},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HTTPError) as ctx_no_default:
+                    urlopen(f"http://127.0.0.1:{port}/", timeout=5)
+                self.assertEqual(ctx_no_default.exception.code, 404)
             finally:
                 server.shutdown()
                 server.server_close()
