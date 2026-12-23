@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 import hashlib
 from http import HTTPStatus
 import http.client
@@ -51,6 +52,19 @@ INTERNAL_DNS_TAG = "LOCAL-INTERNAL-DNS"
 DIRECT_DNS_TYPES = frozenset({"udp", "tcp", "tls", "https", "quic", "h3", "local", "dhcp"})
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error", "fatal", "panic"})
 VALID_CHECK_MODES = ("auto", "always", "never")
+URLTEST_DEFAULT_INTERVAL = 3 * 60 * 1_000_000_000
+URLTEST_DEFAULT_IDLE_TIMEOUT = 30 * 60 * 1_000_000_000
+GO_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
+GO_DURATION_UNIT_NS = {
+    "ns": 1,
+    "us": 1_000,
+    "µs": 1_000,
+    "μs": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60 * 1_000_000_000,
+    "h": 60 * 60 * 1_000_000_000,
+}
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESERVED_PROFILE_NAMES = frozenset({"health", "config"})
 MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
@@ -216,6 +230,71 @@ def validate_check_mode(mode: str) -> str:
         allowed = ", ".join(VALID_CHECK_MODES)
         raise ValueError(f"invalid check mode '{mode}'; expected one of: {allowed}")
     return normalized
+
+
+def parse_go_duration(value: Any) -> int | None:
+    """Parse a Go time.Duration JSON value into nanoseconds; None if invalid."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        return int(value)
+    if not isinstance(value, str) or not value:
+        return None
+    text = value
+    negative = False
+    if text[0] in "+-":
+        negative = text[0] == "-"
+        text = text[1:]
+    if text == "0":
+        return 0
+    if not text:
+        return None
+    total = Decimal(0)
+    position = 0
+    while position < len(text):
+        match = GO_DURATION_PART_RE.match(text, position)
+        if match is None:
+            return None
+        total += Decimal(match.group(1)) * GO_DURATION_UNIT_NS[match.group(2)]
+        position = match.end()
+    if negative:
+        total = -total
+    if total < -9_223_372_036_854_775_808 or total > 9_223_372_036_854_775_807:
+        return None
+    return int(total)
+
+
+def _effective_urltest_duration(value: Any, default: int) -> int | None:
+    if value is None:
+        return default
+    parsed = parse_go_duration(value)
+    if parsed is None:
+        return None
+    return default if parsed == 0 else parsed
+
+
+def _normalize_urltest_outbounds(config: dict[str, Any]) -> None:
+    """Keep urltest within sing-box 1.14's interval <= idle_timeout constraint."""
+    outbounds = config.get("outbounds")
+    if not isinstance(outbounds, list):
+        return
+    for outbound in outbounds:
+        if not isinstance(outbound, dict) or outbound.get("type") != "urltest":
+            continue
+        interval_value = outbound.get("interval")
+        interval = _effective_urltest_duration(interval_value, URLTEST_DEFAULT_INTERVAL)
+        idle_timeout = _effective_urltest_duration(
+            outbound.get("idle_timeout"), URLTEST_DEFAULT_IDLE_TIMEOUT
+        )
+        if interval is None or idle_timeout is None or interval <= idle_timeout:
+            continue
+        if interval_value is not None and parse_go_duration(interval_value) == interval:
+            outbound["idle_timeout"] = interval_value
+        else:
+            # interval was omitted, zero, or otherwise replaced by the 3m default.
+            outbound["idle_timeout"] = "3m"
 
 
 def parse_bool_query(value: str, name: str) -> bool:
@@ -708,6 +787,8 @@ def enhance_config_bytes(raw: bytes, options: PatchOptions) -> bytes:
 
     if not isinstance(config, dict):
         raise ValueError("the sing-box configuration root must be a JSON object")
+
+    _normalize_urltest_outbounds(config)
 
     if log_level:
         require_object(config, "log")["level"] = log_level

@@ -165,6 +165,93 @@ class SettingsTests(unittest.TestCase):
 
 
 class PatchTests(unittest.TestCase):
+    def test_parse_go_duration(self):
+        self.assertEqual(sbp.parse_go_duration("1h30m"), 5_400 * 1_000_000_000)
+        self.assertEqual(sbp.parse_go_duration("1.5s"), 1_500_000_000)
+        self.assertEqual(sbp.parse_go_duration("500ms"), 500_000_000)
+        self.assertEqual(sbp.parse_go_duration("43200m"), 720 * 3_600 * 1_000_000_000)
+        self.assertEqual(sbp.parse_go_duration("+2m"), 120_000_000_000)
+        self.assertEqual(sbp.parse_go_duration("-1s"), -1_000_000_000)
+        self.assertEqual(sbp.parse_go_duration("0"), 0)
+        for invalid in ("", "1d", "1m ", "abc", None, True, 1.5, "1h30"):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(sbp.parse_go_duration(invalid))
+
+    def test_urltest_interval_raises_short_or_missing_idle_timeout(self):
+        cfg = sample_upstream_config()
+        cfg["outbounds"].append({
+            "type": "urltest",
+            "tag": "Auto",
+            "outbounds": ["Proxy"],
+            "interval": "43200m",
+        })
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), sbp.PatchOptions())
+        )
+        auto = patched["outbounds"][-1]
+        self.assertEqual(auto["interval"], "43200m")
+        self.assertEqual(auto["idle_timeout"], "43200m")
+        # Re-running the enhancer must not keep changing the outbound.
+        self.assertEqual(
+            json.loads(
+                sbp.enhance_config_bytes(
+                    json.dumps(patched).encode("utf-8"), sbp.PatchOptions()
+                )
+            ),
+            patched,
+        )
+
+    def test_urltest_interval_raises_explicitly_shorter_idle_timeout(self):
+        cfg = sample_upstream_config()
+        cfg["outbounds"].append({
+            "type": "urltest",
+            "tag": "Auto",
+            "outbounds": ["Proxy"],
+            "interval": "1h",
+            "idle_timeout": "30m",
+        })
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), sbp.PatchOptions())
+        )
+        self.assertEqual(patched["outbounds"][-1]["interval"], "1h")
+        self.assertEqual(patched["outbounds"][-1]["idle_timeout"], "1h")
+
+    def test_urltest_default_interval_raises_too_small_idle_timeout(self):
+        cfg = sample_upstream_config()
+        cfg["outbounds"].append({
+            "type": "urltest",
+            "tag": "Auto",
+            "outbounds": ["Proxy"],
+            "idle_timeout": "1m",
+        })
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), sbp.PatchOptions())
+        )
+        self.assertEqual(patched["outbounds"][-1].get("interval"), None)
+        self.assertEqual(patched["outbounds"][-1]["idle_timeout"], "3m")
+
+    def test_urltest_valid_or_unparseable_durations_are_untouched(self):
+        cfg = sample_upstream_config()
+        auto = {
+            "type": "urltest",
+            "tag": "Auto",
+            "outbounds": ["Proxy"],
+            "interval": "43200m",
+            "idle_timeout": "43201m",
+        }
+        malformed = {
+            "type": "urltest",
+            "tag": "Malformed",
+            "outbounds": ["Proxy"],
+            "interval": "30d",
+            "idle_timeout": "1m",
+        }
+        cfg["outbounds"].extend([auto, malformed])
+        patched = json.loads(
+            sbp.enhance_config_bytes(json.dumps(cfg).encode("utf-8"), sbp.PatchOptions())
+        )
+        self.assertEqual(patched, cfg)
+
     def test_android_system_routing(self):
         cfg = sample_upstream_config()
         reject = {"network": "udp", "port": 443, "action": "reject"}

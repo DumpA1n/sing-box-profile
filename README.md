@@ -24,9 +24,11 @@
 | `real_ip_proxy` | 复用或创建直连 DNS（自动跳过 `fakeip`、`LOCAL-INTERNAL-DNS` 与 `tailscale` 类型） | `dns.rules` 位于 `fakeip` 之前，保持原有代理出站路由不变 |
 | `android_direct` | 按 Android 包名直连，指定的 TCP 域名继续匹配上游规则 | 在常规 UDP 拒绝规则之前处理 UDP，在域名嗅探之后处理 TCP |
 
-Android 客户端需要先让目标应用进入 VPN。共享 UID 的应用应一起从客户端绕过名单中移除，并将所有共享包名填入顶层 `android_direct.packages`。可通过 `pm list packages --uid 1000` 核对系统包。将 `android_direct.except_domains` 设为 `["www.google.com"]` 可让 ColorOS 的 Google 检测请求沿用上游分流。这里按完整域名匹配，适用于全部订阅。未配置包名时默认关闭。系统 DNS 仍使用上游的 DNS 规则。
+Android 客户端需要先让目标应用进入 VPN。使用 SFA 分应用代理时需关闭托管模式（自动排除中国应用），改用手动排除名单，否则应用安装或更新后会被自动重新加入系统包。共享 UID 的应用应一起从客户端绕过名单中移除，并将所有共享包名填入顶层 `android_direct.packages`。可通过 `pm list packages --uid 1000` 核对系统包。将 `android_direct.except_domains` 设为 `["www.google.com"]` 可让 ColorOS 的 Google 检测请求沿用上游分流。这里按完整域名匹配，适用于全部订阅。未配置包名时默认关闭。系统 DNS 仍使用上游的 DNS 规则。
 
 `domain_suffix` 同时匹配根域名与所有子域名。
+
+此外，生成配置时会自动修正 `urltest` 出站的启动校验：sing-box 1.14 要求生效的 `interval` 不得大于 `idle_timeout`（缺省分别为 `3m` / `30m`）。当上游给出的 `interval` 更大时（例如只写了 `interval: 43200m` 而省略 `idle_timeout`），会将其 `idle_timeout` 抬高到与 `interval` 一致，`interval` 保持不变；合法的值和无法解析的时长字符串不受影响。
 
 ## 配置示例
 
