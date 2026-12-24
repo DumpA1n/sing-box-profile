@@ -126,7 +126,7 @@ Android 客户端需要先让目标应用进入 VPN。使用 SFA 分应用代理
 
 ## HTTP 接口与常用命令
 
-- **订阅地址**：`GET /<name>` 与 `GET /<name>.json` 返回 `profiles.<name>` 对应的订阅；`GET /` 与 `GET /config.json` 指向 `default_profile`（未指定时，若 `profiles` 只有一项则指向该项，否则在存在 `main` 时指向 `main`）。自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`。
+- **订阅地址**：`GET` / `HEAD` `/<name>` 与 `/<name>.json` 返回 `profiles.<name>` 对应的订阅；`/` 与 `/config.json` 指向 `default_profile`（未指定时，若 `profiles` 只有一项则指向该项，否则在存在 `main` 时指向 `main`）。自动透传 sing-box 系列客户端（`sing-box` / `SFM` / `SFW` / `SFI` / `SFA`）的 `User-Agent`，其他请求回退为 `sing-box`；同时缓存并透传上游的 `Subscription-Userinfo`、`Profile-Title`、`Profile-Update-Interval`、`Profile-Web-Page-Url` 与 `Content-Disposition` 响应头。
 - **查询参数覆盖**：支持 `?log=<level>`、`?ts=0|1`、`?internal=0|1`、`?real_ip=0|1`，仅作用于当前请求，优先级高于 `settings.json`。
 - **健康检查**：`GET /health` 返回 HTTP `204`。
 - **拉取、校验与缓存**：上游拉取在 30 秒总超时内按 1/2/4 秒退避重试，每次重试重新读取系统代理。`check` 默认值为 `auto`，发现 `sing-box` CLI 时（包括 macOS Homebrew 路径）在写缓存前执行 `sing-box check`，未安装 CLI 时自动跳过；设为 `always` 可强制校验。请求最多等待 10 秒获取最新配置，超时或上游失败时返回上次校验通过的本地缓存。

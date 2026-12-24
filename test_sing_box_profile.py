@@ -810,6 +810,108 @@ class GeneratorAndServiceTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_upstream_subscription_headers_passthrough_and_cache_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_file = root / "settings.json"
+            settings_file.write_text(
+                json.dumps(
+                    {
+                        "check": "never",
+                        "tailscale": {"enabled": False},
+                        "profiles": {"main": {"url": "https://example.invalid/sub"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            logger = sbp.Logger(root / "test.log")
+            gen = sbp.Generator(settings_file, sbp.CliOverrides(), root / "cache", logger)
+            server = sbp.LocalSubscriptionServer(("127.0.0.1", 0), sbp.make_handler(gen, logger))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            upstream_bytes = json.dumps(sample_upstream_config()).encode("utf-8")
+            fake_headers = {
+                "subscription-userinfo": "upload=1024; download=2048; total=1073741824; expire=1800000000",
+                "Profile-Title": "base64:RHVtcGFpbg==",
+                "profile-update-interval": "24",
+                "Profile-Web-Page-Url": "https://example.invalid/tok/stats",
+                "Content-Disposition": 'attachment; filename="Dumpain.json"',
+                "X-Ignore-Me": "should-not-forward",
+                "Set-Cookie": "bad=1",
+            }
+
+            class _FakeResp:
+                headers = fake_headers
+
+                def read(self) -> bytes:
+                    return upstream_bytes
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            fake_opener = Mock()
+            fake_opener.open.return_value = _FakeResp()
+
+            try:
+                with patch("sing_box_profile.build_opener", return_value=fake_opener):
+                    with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(
+                            resp.headers.get("Subscription-Userinfo"),
+                            "upload=1024; download=2048; total=1073741824; expire=1800000000",
+                        )
+                        self.assertEqual(resp.headers.get("Profile-Title"), "base64:RHVtcGFpbg==")
+                        self.assertEqual(resp.headers.get("Profile-Update-Interval"), "24")
+                        self.assertEqual(
+                            resp.headers.get("Profile-Web-Page-Url"),
+                            "https://example.invalid/tok/stats",
+                        )
+                        self.assertEqual(
+                            resp.headers.get("Content-Disposition"),
+                            'attachment; filename="Dumpain.json"',
+                        )
+                        self.assertIsNone(resp.headers.get("X-Ignore-Me"))
+                        self.assertIsNone(resp.headers.get("Set-Cookie"))
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertIn("outbounds", body)
+
+                # HEAD request also returns forwarded headers with empty body.
+                with patch("sing_box_profile.fetch_subscription", side_effect=RuntimeError("upstream down")):
+                    req = Request(f"http://127.0.0.1:{port}/", method="HEAD")
+                    with urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(
+                            resp.headers.get("Subscription-Userinfo"),
+                            "upload=1024; download=2048; total=1073741824; expire=1800000000",
+                        )
+                        self.assertEqual(resp.read(), b"")
+
+                    # GET fallback from cache also preserves forwarded headers.
+                    with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(
+                            resp.headers.get("Subscription-Userinfo"),
+                            "upload=1024; download=2048; total=1073741824; expire=1800000000",
+                        )
+                        self.assertEqual(resp.headers.get("Profile-Title"), "base64:RHVtcGFpbg==")
+
+                # CRLF header injection values are discarded.
+                sanitized = sbp.extract_forwarded_headers(
+                    {
+                        "Subscription-Userinfo": "upload=1; download=2\r\nEvil: injected",
+                        "Profile-Title": "  clean-title  ",
+                    }
+                )
+                self.assertEqual(sanitized, {"Profile-Title": "clean-title"})
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

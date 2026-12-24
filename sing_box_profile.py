@@ -70,6 +70,13 @@ RESERVED_PROFILE_NAMES = frozenset({"health", "config"})
 MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
 ANDROID_ROOT_SERVICE_DIR = Path("/data/adb/service.d")
 ANDROID_ROOT_CACHE_DIR = Path("/data/adb/sing-box-profile-sync")
+FORWARDED_SUBSCRIPTION_HEADERS = (
+    ("subscription-userinfo", "Subscription-Userinfo"),
+    ("profile-title", "Profile-Title"),
+    ("profile-update-interval", "Profile-Update-Interval"),
+    ("profile-web-page-url", "Profile-Web-Page-Url"),
+    ("content-disposition", "Content-Disposition"),
+)
 
 # GUI clients abandon slow profile updates, so HTTP requests wait up to
 # FRESH_WAIT_SECONDS before falling back to the last validated cached copy.
@@ -1129,12 +1136,48 @@ class _BoundedHTTPSHandler(HTTPSHandler):
         return self.do_open(_BoundedHTTPSConnection, req, context=self._context)
 
 
+class FetchedSubscription(bytes):
+    """Subscription body bytes carrying whitelisted upstream response headers."""
+
+    headers: dict[str, str]
+
+    def __new__(cls, data: bytes, headers: dict[str, str] | None = None) -> FetchedSubscription:
+        obj = super().__new__(cls, data)
+        obj.headers = dict(headers) if headers else {}
+        return obj
+
+
+@dataclass(frozen=True)
+class SubscriptionPayload:
+    content: bytes
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+def extract_forwarded_headers(raw_headers: Any) -> dict[str, str]:
+    if raw_headers is None:
+        return {}
+    lowered: dict[str, str] = {}
+    items = raw_headers.items() if hasattr(raw_headers, "items") else ()
+    for key, value in items:
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        cleaned = value.strip()
+        if not cleaned or "\r" in cleaned or "\n" in cleaned:
+            continue
+        lowered[key.lower()] = cleaned
+    forwarded: dict[str, str] = {}
+    for lower_name, canonical_name in FORWARDED_SUBSCRIPTION_HEADERS:
+        if lower_name in lowered:
+            forwarded[canonical_name] = lowered[lower_name]
+    return forwarded
+
+
 def fetch_subscription(
     url: str,
     user_agent: str,
     timeout: float = FETCH_TIMEOUT_SECONDS,
     retry_delays: tuple[float, ...] = FETCH_RETRY_DELAYS,
-) -> bytes:
+) -> FetchedSubscription:
     if not is_http_url(url):
         raise ValueError("subscription URL must use http or https")
 
@@ -1148,7 +1191,9 @@ def fetch_subscription(
         try:
             opener = build_opener(_BoundedHTTPHandler(), _BoundedHTTPSHandler())
             with opener.open(request, timeout=remaining) as response:
-                return response.read()
+                body = response.read()
+                headers = extract_forwarded_headers(getattr(response, "headers", None))
+                return FetchedSubscription(body, headers=headers)
         except HTTPError as error:
             last_error = f"HTTP {error.code}"
             if error.code != 429 and 400 <= error.code < 500:
@@ -1394,6 +1439,7 @@ class Generation:
     def __init__(self) -> None:
         self.finished = threading.Event()
         self.content: bytes | None = None
+        self.headers: dict[str, str] = {}
         self.error: Exception | None = None
 
 
@@ -1419,14 +1465,41 @@ class Generator:
     def _cache_path(self, cache_key: str) -> Path:
         return self._cache_dir / f"config-{cache_key}.json"
 
-    def _load_cache(self, cache_key: str) -> bytes | None:
+    def _cache_headers_path(self, cache_key: str) -> Path:
+        return self._cache_dir / f"config-{cache_key}.headers.json"
+
+    def _load_cache(self, cache_key: str) -> SubscriptionPayload | None:
         try:
-            return self._cache_path(cache_key).read_bytes()
+            content = self._cache_path(cache_key).read_bytes()
         except OSError:
             return None
+        headers: dict[str, str] = {}
+        try:
+            raw_meta = self._cache_headers_path(cache_key).read_text(encoding="utf-8")
+            parsed_meta = json.loads(raw_meta)
+            if isinstance(parsed_meta, dict):
+                headers = extract_forwarded_headers(parsed_meta)
+        except (OSError, ValueError):
+            headers = {}
+        return SubscriptionPayload(content=content, headers=headers)
 
-    def _store_cache(self, cache_key: str, content: bytes) -> None:
+    def _store_cache(
+        self,
+        cache_key: str,
+        content: bytes,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         atomic_write_bytes(self._cache_path(cache_key), content)
+        headers_path = self._cache_headers_path(cache_key)
+        clean_headers = extract_forwarded_headers(headers)
+        if clean_headers:
+            encoded = json.dumps(clean_headers, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            atomic_write_bytes(headers_path, encoded)
+        else:
+            try:
+                headers_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def _start(
         self,
@@ -1462,12 +1535,14 @@ class Generator:
     ) -> None:
         try:
             raw = fetch_subscription(url, user_agent)
+            forwarded_headers = extract_forwarded_headers(getattr(raw, "headers", None))
             content = enhance_config_bytes(raw, options)
             self._validator.check_bytes(content, check_mode, sing_box_bin, self._logger)
             try:
-                self._store_cache(cache_key, content)
+                self._store_cache(cache_key, content, forwarded_headers)
             except OSError as error:
                 self._logger.log(f"could not save cached config: {error}")
+            generation.headers = forwarded_headers
             generation.content = content
         except Exception as error:
             generation.error = error
@@ -1477,7 +1552,7 @@ class Generator:
                 self._in_flight.pop(cache_key, None)
             generation.finished.set()
 
-    def config_for_request(self, req: RequestOverrides) -> bytes:
+    def response_for_request(self, req: RequestOverrides) -> SubscriptionPayload:
         settings = load_settings(self._settings_path)
         url, user_agent, options, check_mode, sing_box_bin = build_effective_request(
             settings,
@@ -1488,7 +1563,7 @@ class Generator:
         generation = self._start(cache_key, url, user_agent, options, check_mode, sing_box_bin)
         generation.finished.wait(FRESH_WAIT_SECONDS)
         if generation.content is not None:
-            return generation.content
+            return SubscriptionPayload(content=generation.content, headers=dict(generation.headers))
         cached = self._load_cache(cache_key)
         if cached is not None:
             reason = "generation failed" if generation.error else "generation is still running"
@@ -1497,7 +1572,10 @@ class Generator:
         generation.finished.wait()
         if generation.content is None:
             raise RuntimeError(str(generation.error or "no configuration is available"))
-        return generation.content
+        return SubscriptionPayload(content=generation.content, headers=dict(generation.headers))
+
+    def config_for_request(self, req: RequestOverrides) -> bytes:
+        return self.response_for_request(req).content
 
 
 class LocalSubscriptionServer(ThreadingHTTPServer):
@@ -1553,7 +1631,7 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
             except ConnectionError:
                 logger.log(f"{self.address_string()} - client disconnected before response")
 
-        def do_GET(self) -> None:
+        def _handle_subscription(self, *, head_only: bool) -> None:
             parsed = urlsplit(self.path)
             path = parsed.path
             if path == "/health":
@@ -1576,7 +1654,7 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
                 self.send_error(HTTPStatus.BAD_REQUEST, str(error))
                 return
             try:
-                content = generator.config_for_request(req)
+                payload = generator.response_for_request(req)
             except ProfileNotFoundError:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -1586,10 +1664,19 @@ def make_handler(generator: Generator, logger: Logger) -> type[BaseHTTPRequestHa
                 return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Content-Length", str(len(payload.content)))
             self.send_header("Cache-Control", "no-store")
+            for header_name, header_value in payload.headers.items():
+                self.send_header(header_name, header_value)
             self.end_headers()
-            self.wfile.write(content)
+            if not head_only:
+                self.wfile.write(payload.content)
+
+        def do_GET(self) -> None:
+            self._handle_subscription(head_only=False)
+
+        def do_HEAD(self) -> None:
+            self._handle_subscription(head_only=True)
 
         def log_message(self, format: str, *args: Any) -> None:
             logger.log(f"{self.address_string()} - {format % args}")
