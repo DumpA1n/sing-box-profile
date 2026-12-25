@@ -70,6 +70,13 @@ RESERVED_PROFILE_NAMES = frozenset({"health", "config"})
 MACOS_HOMEBREW_SING_BOX_PATHS = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
 ANDROID_ROOT_SERVICE_DIR = Path("/data/adb/service.d")
 ANDROID_ROOT_CACHE_DIR = Path("/data/adb/sing-box-profile-sync")
+ANDROID_SFA_PACKAGE = "io.nekohasekai.sfa"
+ANDROID_SFA_VPN_SERVICE = f"{ANDROID_SFA_PACKAGE}/.bg.VPNService"
+ANDROID_SFA_VPN_ACTION = f"{ANDROID_SFA_PACKAGE}.SERVICE"
+ANDROID_SFA_BOOT_RECEIVER = f"{ANDROID_SFA_PACKAGE}/{ANDROID_SFA_PACKAGE}.bg.BootReceiver"
+ANDROID_SFA_SETTINGS_DB = Path(f"/data/user/0/{ANDROID_SFA_PACKAGE}/databases/settings.db")
+ANDROID_SFA_AUTOSTART_SERVICE_NAME = "sing-box-autostart"
+ANDROID_SFA_AUTOSTART_LOCK = Path("/data/local/tmp/sing_box_autostart.lock")
 FORWARDED_SUBSCRIPTION_HEADERS = (
     ("subscription-userinfo", "Subscription-Userinfo"),
     ("profile-title", "Profile-Title"),
@@ -2285,6 +2292,151 @@ def build_android_service_script(
     return "\n".join(lines)
 
 
+def build_android_sfa_autostart_script(
+    python_exe: Path,
+    port: int,
+    log_file: Path,
+    lock_file: Path = ANDROID_SFA_AUTOSTART_LOCK,
+    settings_db: Path = ANDROID_SFA_SETTINGS_DB,
+) -> str:
+    port_hex = f"{port:04X}"
+    quoted_python = shlex.quote(str(python_exe))
+    quoted_log = shlex.quote(str(log_file))
+    quoted_log_dir = shlex.quote(str(log_file.parent))
+    quoted_lock = shlex.quote(str(lock_file))
+    quoted_db = shlex.quote(str(settings_db))
+    quoted_pkg = shlex.quote(ANDROID_SFA_PACKAGE)
+    quoted_action = shlex.quote(ANDROID_SFA_VPN_ACTION)
+    quoted_svc = shlex.quote(ANDROID_SFA_VPN_SERVICE)
+    py_read_flag = (
+        "import sqlite3, sys; "
+        "p = sys.argv[1]; "
+        "con = sqlite3.connect(f'file:{p}?mode=ro', uri=True); "
+        "r = con.execute('SELECT value FROM KeyValueEntity WHERE key=?', ('started_by_user',)).fetchone(); "
+        "con.close(); "
+        "print('1' if r and r[0] == b'\\x01' else '0')"
+    )
+    quoted_py_code = shlex.quote(py_read_flag)
+
+    lines = [
+        "#!/system/bin/sh",
+        f"LOG={quoted_log}",
+        f"LOCK={quoted_lock}",
+        "",
+        "log() {",
+        f"    mkdir -p {quoted_log_dir} 2>/dev/null || true",
+        '    printf \'[%s] %s\\n\' "$(date \'+%Y-%m-%d %H:%M:%S\')" "$*" >> "$LOG"',
+        "}",
+        "",
+        "acquire_lock() {",
+        "    if [ -x /data/adb/ksu/bin/busybox ]; then",
+        "        /data/adb/ksu/bin/busybox flock -n 9 9>&9",
+        "    elif [ -x /data/adb/magisk/busybox ]; then",
+        "        /data/adb/magisk/busybox flock -n 9 9>&9",
+        "    elif command -v flock >/dev/null 2>&1; then",
+        "        flock -n 9 9>&9",
+        "    else",
+        "        return 0",
+        "    fi",
+        "}",
+        "",
+        "is_vpn_running() {",
+        '    dumpsys vpn_management 2>/dev/null | grep -Fq "sessionId=sing-box"',
+        "}",
+        "",
+        "cleanup_stale_iptables() {",
+        "    for bin in /system/bin/iptables /system/bin/ip6tables; do",
+        '        [ -x "$bin" ] || continue',
+        "        for tbl in nat mangle filter raw; do",
+        '            "$bin" -w -t "$tbl" -S 2>/dev/null | grep -i \'sing-box\' | while IFS= read -r rule; do',
+        '                case "$rule" in',
+        "                    -A\\ *)",
+        '                        del_rule="${rule#-A }"',
+        '                        "$bin" -w -t "$tbl" -D $del_rule 2>/dev/null || true',
+        "                        ;;",
+        "                esac",
+        "            done",
+        '            "$bin" -w -t "$tbl" -S 2>/dev/null | awk \'/^-N / && tolower($2) ~ /sing-box/ {print $2}\' | while IFS= read -r chain; do',
+        '                "$bin" -w -t "$tbl" -F "$chain" 2>/dev/null || true',
+        '                "$bin" -w -t "$tbl" -X "$chain" 2>/dev/null || true',
+        "            done",
+        "        done",
+        "    done",
+        "}",
+        "",
+        "(",
+        '    exec 9>"$LOCK"',
+        "    acquire_lock || exit 0",
+        "",
+        '    while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] \\',
+        f"        || [ ! -x {quoted_python} ] \\",
+        f"        || [ ! -r {quoted_db} ]; do",
+        "        sleep 2",
+        "    done",
+        "",
+        "    i=0",
+        '    while [ "$i" -lt 15 ]; do',
+        f'        if grep -Eq ":{port_hex}[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then',
+        "            break",
+        "        fi",
+        "        sleep 1",
+        "        i=$((i + 1))",
+        "    done",
+        "",
+        "    if is_vpn_running; then",
+        '        log "already running (sessionId=sing-box), skip"',
+        "        exit 0",
+        "    fi",
+        "",
+        f"    should_start=$({quoted_python} -c {quoted_py_code} {quoted_db} 2>/dev/null || echo 0)",
+        '    if [ "$should_start" != "1" ]; then',
+        '        log "started_by_user=$should_start, skip autostart"',
+        "        exit 0",
+        "    fi",
+        "",
+        f"    cmd appops set {quoted_pkg} ACTIVATE_VPN allow 2>/dev/null || true",
+        f"    cmd appops set {quoted_pkg} ESTABLISH_VPN_SERVICE allow 2>/dev/null || true",
+        "",
+        "    for attempt in 1 2 3; do",
+        "        if is_vpn_running; then",
+        '            log "running on attempt $attempt"',
+        "            exit 0",
+        "        fi",
+        "        cleanup_stale_iptables",
+        f'        log "attempt $attempt: starting {ANDROID_SFA_VPN_SERVICE}"',
+        f"        am start-foreground-service -a {quoted_action} -n {quoted_svc} >/dev/null 2>&1 || true",
+        "        sleep 6",
+        "        if is_vpn_running; then",
+        '            log "started successfully on attempt $attempt"',
+        "            exit 0",
+        "        fi",
+        "    done",
+        '    log "failed to confirm sessionId=sing-box after 3 attempts"',
+        ") </dev/null >/dev/null 2>&1 &",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _android_sfa_installed() -> bool:
+    return ANDROID_SFA_SETTINGS_DB.parent.parent.is_dir()
+
+
+def _set_android_component_state(component: str, enabled: bool) -> None:
+    action = "enable" if enabled else "disable"
+    try:
+        subprocess.run(["pm", action, component], capture_output=True, check=False)
+    except OSError:
+        pass
+
+
+def _set_android_selinux_context(path: Path, context: str = "u:object_r:adb_data_file:s0") -> None:
+    try:
+        subprocess.run(["chcon", context, str(path)], capture_output=True, check=False)
+    except OSError:
+        pass
+
+
 def _pid_matches_service(pid: int) -> bool:
     try:
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -2332,13 +2484,27 @@ def _install_android_service(
     log_file: Path,
     force: bool,
     start_now: bool,
+    port: int = DEFAULT_LISTEN_PORT,
+    sfa_autostart: bool | None = None,
 ) -> int:
     _validate_service_filename(service_name)
     backend, service_dir = _android_service_backend()
+    if sfa_autostart is True and backend != "root":
+        raise RuntimeError("--sfa-autostart requires Android root (/data/adb/service.d)")
+    install_sfa = (
+        backend == "root"
+        and (sfa_autostart is True or (sfa_autostart is None and _android_sfa_installed()))
+    )
     script_path = service_dir / f"{service_name}.sh"
     if script_path.exists() and not force:
         raise RuntimeError(
             f"Android service script '{script_path}' already exists. Use --force to replace it."
+        )
+    autostart_script_path = service_dir / f"{ANDROID_SFA_AUTOSTART_SERVICE_NAME}.sh"
+    if install_sfa and autostart_script_path.exists() and not force:
+        raise RuntimeError(
+            f"Android SFA autostart script '{autostart_script_path}' already exists. "
+            "Use --force to replace it."
         )
 
     cache_dir = default_cache_dir()
@@ -2360,6 +2526,20 @@ def _install_android_service(
     ).encode("utf-8")
     atomic_write_bytes(script_path, script_bytes)
     os.chmod(script_path, 0o755)
+    if backend == "root":
+        _set_android_selinux_context(script_path)
+
+    if install_sfa:
+        autostart_log = cache_dir / "autostart.log"
+        autostart_bytes = build_android_sfa_autostart_script(
+            python_exe=python_exe,
+            port=port,
+            log_file=autostart_log,
+        ).encode("utf-8")
+        atomic_write_bytes(autostart_script_path, autostart_bytes)
+        os.chmod(autostart_script_path, 0o755)
+        _set_android_selinux_context(autostart_script_path)
+        _set_android_component_state(ANDROID_SFA_BOOT_RECEIVER, enabled=False)
 
     if start_now:
         _stop_android_service(pid_file)
@@ -2377,8 +2557,21 @@ def _install_android_service(
             raise RuntimeError(
                 f"service exited immediately with code {proc.returncode}; check {log_file}"
             )
+        if install_sfa:
+            subprocess.Popen(
+                ["/system/bin/sh", str(autostart_script_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
     print(f"Installed Android service ({backend}) {script_path}: {endpoints_summary}")
+    if install_sfa:
+        print(
+            f"Installed Android SFA autostart {autostart_script_path} "
+            f"(disabled {ANDROID_SFA_BOOT_RECEIVER})"
+        )
     return 0
 
 
@@ -2391,6 +2584,12 @@ def _uninstall_android_service(service_name: str) -> int:
     if script_path.exists():
         script_path.unlink()
     print(f"Removed Android service ({backend}) {script_path}")
+    if backend == "root":
+        autostart_path = service_dir / f"{ANDROID_SFA_AUTOSTART_SERVICE_NAME}.sh"
+        if autostart_path.exists():
+            autostart_path.unlink()
+            _set_android_component_state(ANDROID_SFA_BOOT_RECEIVER, enabled=True)
+            print(f"Removed Android SFA autostart {autostart_path}")
     return 0
 
 
@@ -2452,7 +2651,11 @@ def command_install_service(args: argparse.Namespace) -> int:
             log_file=log_file,
             force=args.force,
             start_now=start_now,
+            port=port,
+            sfa_autostart=args.sfa_autostart,
         )
+    if args.sfa_autostart is True:
+        raise RuntimeError("--sfa-autostart is only supported on Android (root)")
     if sys.platform.startswith("linux"):
         return _install_linux_service(
             service_name=service_name,
@@ -2573,6 +2776,15 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--log-file", metavar="FILE", help="Override service log file path")
     install.add_argument("--force", action="store_true", help="Replace an existing service")
     install.add_argument("--no-start", action="store_true", help="Register without starting immediately")
+    install.add_argument(
+        "--sfa-autostart",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Android root only: install SFA VPN boot script, clean stale iptables chains "
+            "before start, and disable SFA BootReceiver (default: auto when SFA is installed)"
+        ),
+    )
     install.set_defaults(handler=command_install_service)
 
     uninstall = subparsers.add_parser(

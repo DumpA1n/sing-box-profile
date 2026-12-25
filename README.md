@@ -109,6 +109,8 @@ Android 客户端需要先让目标应用进入 VPN。使用 SFA 分应用代理
    | Android（Root） | KernelSU / Magisk `/data/adb/service.d/` | `sing-box-profile-sync` | `/data/adb/sing-box-profile-sync/sync.log` |
    | Android（Termux） | Termux:Boot（`~/.termux/boot/`） | `sing-box-profile-sync` | `~/.cache/sing-box-profile-sync/sync.log` |
 
+   在 Android（Root）环境检测到已安装 `io.nekohasekai.sfa` 时，`install-service` 默认一并生成 `/data/adb/service.d/sing-box-autostart.sh` 并禁用 SFA 自带的 `BootReceiver`（避免冷启动时触发 `workingDir` 未初始化异常）。开机或软重启后，该脚本等待系统就绪及本地订阅端口监听，仅在 `settings.db` 中 `started_by_user` 为开启且 VPN 未连接（`sessionId=sing-box` 不存在）时清理残留的 `sing-box` `iptables`/`ip6tables` 链并拉起 `io.nekohasekai.sfa/.bg.VPNService`，日志写入 `/data/adb/sing-box-profile-sync/autostart.log`。传入 `--no-sfa-autostart` 可跳过此步；执行 `uninstall-service` 会移除该脚本并恢复 `BootReceiver`。
+
 4. 卸载自启服务（保留 `settings.json`、订阅文件及客户端内的 Tailscale 状态）：
 
    ```sh

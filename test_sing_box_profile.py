@@ -2,7 +2,9 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -688,6 +690,106 @@ class GeneratorAndServiceTests(unittest.TestCase):
                 patch("sing_box_profile.is_android", return_value=True), \
                 patch("sing_box_profile._is_root_posix", return_value=True):
             self.assertEqual(sbp.default_cache_dir(), sbp.ANDROID_ROOT_CACHE_DIR)
+
+    def test_android_sfa_autostart_script_and_install_uninstall(self):
+        script = sbp.build_android_sfa_autostart_script(
+            python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
+            port=18080,
+            log_file=PurePosixPath("/data/adb/sing-box-profile-sync/autostart.log"),
+        )
+        self.assertTrue(script.startswith("#!/system/bin/sh\n"))
+        self.assertTrue(script.endswith(") </dev/null >/dev/null 2>&1 &\n"))
+        self.assertIn("getprop sys.boot_completed", script)
+        self.assertIn(":46A0[[:space:]]+", script)
+        self.assertIn("sessionId=sing-box", script)
+        self.assertIn("started_by_user", script)
+        self.assertIn("cleanup_stale_iptables", script)
+        self.assertIn("/system/bin/iptables /system/bin/ip6tables", script)
+        self.assertIn("ACTIVATE_VPN allow", script)
+        self.assertIn("ESTABLISH_VPN_SERVICE allow", script)
+        self.assertIn(
+            "am start-foreground-service -a io.nekohasekai.sfa.SERVICE -n io.nekohasekai.sfa/.bg.VPNService",
+            script,
+        )
+        # Verify POSIX shell syntax when sh is available.
+        if shutil.which("sh"):
+            proc = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        custom_port_script = sbp.build_android_sfa_autostart_script(
+            python_exe=PurePosixPath("/data/data/com.termux/files/usr/bin/python3"),
+            port=19090,
+            log_file=PurePosixPath("/data/adb/sing-box-profile-sync/autostart.log"),
+        )
+        self.assertIn(":4A92[[:space:]]+", custom_port_script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc_dir = root / "service.d"
+            cache_dir = root / "cache"
+            svc_dir.mkdir()
+            with patch("sing_box_profile._android_service_backend", return_value=("root", svc_dir)), \
+                    patch("sing_box_profile.default_cache_dir", return_value=cache_dir), \
+                    patch("sing_box_profile._android_sfa_installed", return_value=True), \
+                    patch("sing_box_profile._set_android_component_state") as set_comp, \
+                    patch("sing_box_profile._set_android_selinux_context") as set_ctx:
+                rc = sbp._install_android_service(
+                    service_name="sing-box-profile-sync",
+                    serve_args=["/data/adb/sing-box-profile/sing_box_profile.py", "serve"],
+                    working_dir=root,
+                    endpoints_summary="http://127.0.0.1:18080/",
+                    log_file=cache_dir / "sync.log",
+                    force=True,
+                    start_now=False,
+                    port=18080,
+                    sfa_autostart=None,
+                )
+                self.assertEqual(rc, 0)
+                autostart_path = svc_dir / "sing-box-autostart.sh"
+                self.assertTrue(autostart_path.is_file())
+                set_comp.assert_called_once_with(sbp.ANDROID_SFA_BOOT_RECEIVER, enabled=False)
+                self.assertEqual(set_ctx.call_count, 2)
+
+                # Explicit --no-sfa-autostart skips updating the SFA script and BootReceiver.
+                autostart_path.unlink()
+                set_comp.reset_mock()
+                rc = sbp._install_android_service(
+                    service_name="sing-box-profile-sync",
+                    serve_args=["/data/adb/sing-box-profile/sing_box_profile.py", "serve"],
+                    working_dir=root,
+                    endpoints_summary="http://127.0.0.1:18080/",
+                    log_file=cache_dir / "sync.log",
+                    force=True,
+                    start_now=False,
+                    port=18080,
+                    sfa_autostart=False,
+                )
+                self.assertEqual(rc, 0)
+                self.assertFalse(autostart_path.exists())
+                set_comp.assert_not_called()
+
+                # Recreate autostart script and verify uninstall removes it and re-enables BootReceiver.
+                autostart_path.write_text("#!/system/bin/sh\n", encoding="utf-8")
+                rc = sbp._uninstall_android_service("sing-box-profile-sync")
+                self.assertEqual(rc, 0)
+                self.assertFalse((svc_dir / "sing-box-profile-sync.sh").exists())
+                self.assertFalse(autostart_path.exists())
+                set_comp.assert_called_once_with(sbp.ANDROID_SFA_BOOT_RECEIVER, enabled=True)
+
+            # Requesting --sfa-autostart on Termux backend raises RuntimeError.
+            with patch("sing_box_profile._android_service_backend", return_value=("termux", svc_dir)):
+                with self.assertRaises(RuntimeError):
+                    sbp._install_android_service(
+                        service_name="sing-box-profile-sync",
+                        serve_args=["/data/adb/sing-box-profile/sing_box_profile.py", "serve"],
+                        working_dir=root,
+                        endpoints_summary="http://127.0.0.1:18080/",
+                        log_file=cache_dir / "sync.log",
+                        force=True,
+                        start_now=False,
+                        port=18080,
+                        sfa_autostart=True,
+                    )
 
     def test_http_server_routes_query_overrides_and_hot_reload(self):
         with tempfile.TemporaryDirectory() as tmp:
