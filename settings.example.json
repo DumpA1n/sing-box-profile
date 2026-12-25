@@ -27,6 +27,7 @@
   },
   "profiles": {
     "main": {
+      "local_direct": false,
       "url_file": "subscription-url.txt"
     }
   }

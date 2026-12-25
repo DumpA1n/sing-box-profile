@@ -252,6 +252,41 @@ class PatchTests(unittest.TestCase):
         )
         self.assertEqual(patched, cfg)
 
+    def test_local_direct_is_per_profile_and_preserves_tun_dns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"profiles": {
+                "a": {"url": "https://example.invalid/a", "local_direct": True},
+                "b": {"url": "https://example.invalid/b"},
+            }}))
+            settings = sbp.load_settings(path)
+            self.assertFalse(settings.profiles["b"].local_direct)
+            _, _, opts, _, _ = sbp.build_effective_request(
+                settings, sbp.CliOverrides(), sbp.RequestOverrides(profile_name="a")
+            )
+        cfg = sample_upstream_config()
+        cfg["inbounds"][0]["route_exclude_address"] = ["192.0.2.1/32"]
+        raw = json.dumps(cfg).encode()
+        result = sbp.enhance_config_bytes(raw, opts)
+        self.assertEqual(sbp.enhance_config_bytes(result, opts), result)
+        patched = json.loads(result)
+        bypass = patched["inbounds"][0]["route_exclude_address"]
+        self.assertIn("192.0.2.1/32", bypass)
+        self.assertIn("100.64.0.0/10", bypass)
+        self.assertIn("172.18.0.0/16", bypass)
+        self.assertNotIn("172.19.0.0/16", bypass)
+        self.assertNotIn("172.16.0.0/12", bypass)
+        self.assertEqual(patched["route"]["rules"][:3], [
+            {"port": 53, "action": "hijack-dns"},
+            {"ip_is_private": True, "action": "route", "outbound": "Direct"},
+            {"action": "sniff", "timeout": "300ms"},
+        ])
+        self.assertNotEqual(sbp.compute_cache_key("url", "SFW", opts),
+                            sbp.compute_cache_key("url", "SFW", sbp.PatchOptions()))
+        ts = sbp.TailscaleSettings(enabled=True)
+        self.assertEqual(sbp.enhance_config_bytes(raw, sbp.PatchOptions(tailscale=ts, local_direct=True)),
+                         sbp.enhance_config_bytes(raw, sbp.PatchOptions(tailscale=ts)))
+
     def test_android_system_routing(self):
         cfg = sample_upstream_config()
         reject = {"network": "udp", "port": 443, "action": "reject"}
