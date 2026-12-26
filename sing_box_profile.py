@@ -126,6 +126,7 @@ class ProfileConfig:
     tailscale: TailscaleSettings = field(default_factory=TailscaleSettings)
     internal_dns: InternalDnsSettings = field(default_factory=InternalDnsSettings)
     real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
+    local_direct: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,7 @@ class PatchOptions:
     real_ip_proxy: RealIpProxySettings = field(default_factory=RealIpProxySettings)
     log_level: str | None = None
     android_direct: AndroidDirectSettings = field(default_factory=AndroidDirectSettings)
+    local_direct: bool = False
 
 
 def is_android() -> bool:
@@ -494,6 +496,7 @@ def _parse_profiles(
             tailscale=ts,
             internal_dns=internal,
             real_ip_proxy=real_ip,
+            local_direct=_parse_bool(entry.get("local_direct"), False, f"{prefix}.local_direct"),
         )
     return profiles
 
@@ -756,6 +759,41 @@ def _tun_has_ipv6(tuns: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _apply_local_direct(config: dict[str, Any]) -> None:
+    # Preserve the TUN's own subnet, including its virtual DNS server.
+    networks = ("10.0.0.0/8", TS_CIDR, "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+    for tun in config.get("inbounds", []):
+        if tun.get("type") != "tun":
+            continue
+        excluded = list_value(tun.get("route_exclude_address"))
+        blocks = [ipaddress.ip_network(n) for n in networks]
+        for addr in list_value(tun.get("address")):
+            subnet = ipaddress.ip_interface(addr).network
+            # Keep the enclosing /16 for IPv4 and /48 for IPv6 out of the bypass list.
+            keep = subnet.supernet(new_prefix=min(subnet.prefixlen, 16 if subnet.version == 4 else 48))
+            remaining = []
+            for block in blocks:
+                if not block.overlaps(keep):
+                    remaining.append(block)
+                elif keep.subnet_of(block):
+                    remaining.extend(block.address_exclude(keep))
+            blocks = remaining
+        tun["route_exclude_address"] = list(dict.fromkeys(excluded + [str(n) for n in blocks]))
+
+    direct = find_direct_tag(require_array(config, "outbounds"))
+    rules = require_array(require_object(config, "route"), "rules")
+    dns = {"port": 53, "action": "hijack-dns"}
+    private = {"ip_is_private": True, "action": "route", "outbound": direct}
+    rest = []
+    for rule in rules:
+        if rule in (dns, private, {"ip_is_private": True, "outbound": direct}):
+            continue
+        if rule.get("action") == "sniff":
+            rule.setdefault("timeout", "300ms")
+        rest.append(rule)
+    rules[:] = [dns, private, *rest]
+
+
 def _apply_android_direct(config: dict[str, Any], settings: AndroidDirectSettings) -> None:
     if not settings.packages:
         return
@@ -944,6 +982,8 @@ def enhance_config_bytes(raw: bytes, options: PatchOptions) -> bytes:
             )
         route["rules"] = route_rules
 
+    if options.local_direct and not ts_active:
+        _apply_local_direct(config)
     _apply_android_direct(config, options.android_direct)
     rendered = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     return rendered.encode("utf-8")
@@ -1404,6 +1444,7 @@ def build_effective_request(
         real_ip_proxy=real_ip_proxy,
         log_level=log_level,
         android_direct=settings.android_direct,
+        local_direct=profile.local_direct,
     )
 
     check_mode = validate_check_mode(cli.check or profile.check)
@@ -1433,6 +1474,8 @@ def compute_cache_key(url: str, user_agent: str, options: PatchOptions) -> str:
             "domain_suffix": list(options.real_ip_proxy.domain_suffix),
         },
     }
+    if options.local_direct:
+        payload["local_direct"] = True
     if options.android_direct.packages:
         payload["android_direct"] = {
             "packages": options.android_direct.packages,

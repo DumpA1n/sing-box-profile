@@ -22,6 +22,7 @@
 | `tailscale` | 新增 `ts-ep` endpoint 与 `DNS-TS`；从 TUN `route_exclude_address` 移除 Tailscale 网段（`100.64.0.0/10`，TUN 含 IPv6 时追加 `fd7a:115c:a1e0::/48`） | `dns.rules` 首部（`ts.net` -> `DNS-TS`，位于 `fakeip` 之前）；`route.rules` 位于前导 `sniff`/`resolve` 之后、上游私网与分流规则之前 |
 | `internal_dns` | 新增 `LOCAL-INTERNAL-DNS`（UDP，上游 `direct` 为空出站时省略 `detour` 以兼容 sing-box 1.12+），解析时 `disable_cache: true` | `dns.rules` 位于 `fakeip` 之前；`route.rules` 位于最后一条 `sniff` 规则之后并转发至 `Direct` |
 | `real_ip_proxy` | 复用或创建直连 DNS（自动跳过 `fakeip`、`LOCAL-INTERNAL-DNS` 与 `tailscale` 类型） | `dns.rules` 位于 `fakeip` 之前，保持原有代理出站路由不变 |
+| `profiles.<name>.local_direct` | 让私网、`100.64.0.0/10` 和 IPv6 本地地址绕过 TUN，保留虚拟网卡所在地址段。默认关闭，启用内置 Tailscale 时不生效 | 优先处理 53 端口 DNS，再直连私网。上游未指定嗅探超时时使用 300 毫秒 |
 | `android_direct` | 按 Android 包名直连，指定的 TCP 域名继续匹配上游规则 | 在常规 UDP 拒绝规则之前处理 UDP，在域名嗅探之后处理 TCP |
 
 Android 客户端需要先让目标应用进入 VPN。使用 SFA 分应用代理时需关闭托管模式（自动排除中国应用），改用手动排除名单，否则应用安装或更新后会被自动重新加入系统包。共享 UID 的应用应一起从客户端绕过名单中移除，并将所有共享包名填入顶层 `android_direct.packages`。可通过 `pm list packages --uid 1000` 核对系统包。将 `android_direct.except_domains` 设为 `["www.google.com"]` 可让 ColorOS 的 Google 检测请求沿用上游分流。这里按完整域名匹配，适用于全部订阅。未配置包名时默认关闭。系统 DNS 仍使用上游的 DNS 规则。
